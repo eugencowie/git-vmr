@@ -143,51 +143,51 @@ checksum_source = "mise-versions"
 url = "https://github.com/orhun/git-cliff/releases/download/v2.14.2/git-cliff-2.14.2-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/orhun/git-cliff/releases/assets/573487227"
 
-[[tools."github:axodotdev/oranda"]]
-version = "0.6.5"
-backend = "github:axodotdev/oranda"
+[[tools."github:eugencowie/oranda"]]
+version = "0.6.6"
+backend = "github:eugencowie/oranda"
 specifiers = ["latest"]
 
-[tools."github:axodotdev/oranda"."platforms.linux-arm64"]
-checksum = "sha256:07d1cc07964c53f674da152ef5eb5e213db7f291934440508f64c58a86a1d27a"
-url = "https://github.com/axodotdev/oranda/releases/download/v0.6.5/oranda-aarch64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/axodotdev/oranda/releases/assets/184755894"
+[tools."github:eugencowie/oranda"."platforms.linux-arm64"]
+checksum = "sha256:7edcfb3afab4afdd62706d98b228f5e9406dffdb79a9be24e76b5e095da908b7"
+url = "https://github.com/eugencowie/oranda/releases/download/v0.6.6/oranda-aarch64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/eugencowie/oranda/releases/assets/943591390"
 provenance = "github-attestations"
 
-[tools."github:axodotdev/oranda"."platforms.linux-arm64-musl"]
-checksum = "sha256:bcbc9df8c351e1b5745ab8573e214aea0c63c8c0546c88e62631f80eab3a8a78"
-url = "https://github.com/axodotdev/oranda/releases/download/v0.6.5/oranda-aarch64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/axodotdev/oranda/releases/assets/184755897"
+[tools."github:eugencowie/oranda"."platforms.linux-arm64-musl"]
+checksum = "sha256:1aae668493a4199ecb20bf28c4b370a97cd4a61d6b3873a6aa944e55fe95aafe"
+url = "https://github.com/eugencowie/oranda/releases/download/v0.6.6/oranda-aarch64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/eugencowie/oranda/releases/assets/943591433"
 provenance = "github-attestations"
 
-[tools."github:axodotdev/oranda"."platforms.linux-x64"]
-checksum = "sha256:2db065e8b06253526a81595b9312b8c4468ff42f3f9fbe50a6ff21a42d3516d1"
-url = "https://github.com/axodotdev/oranda/releases/download/v0.6.5/oranda-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/axodotdev/oranda/releases/assets/184755908"
+[tools."github:eugencowie/oranda"."platforms.linux-x64"]
+checksum = "sha256:0a18dc71710a1c68b74878abbbdfc1ee59143490936b6fb998825f792ad4c048"
+url = "https://github.com/eugencowie/oranda/releases/download/v0.6.6/oranda-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/eugencowie/oranda/releases/assets/943591518"
 provenance = "github-attestations"
 
-[tools."github:axodotdev/oranda"."platforms.linux-x64-musl"]
-checksum = "sha256:05171447b827f681ec19142d0bb983a8691f65c54820d821e66ee7a419fbd88b"
-url = "https://github.com/axodotdev/oranda/releases/download/v0.6.5/oranda-x86_64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/axodotdev/oranda/releases/assets/184755910"
+[tools."github:eugencowie/oranda"."platforms.linux-x64-musl"]
+checksum = "sha256:d2947c8879cd7b6b2b3bca21521523dd95a67014a59f737f9bfab55fa2a90196"
+url = "https://github.com/eugencowie/oranda/releases/download/v0.6.6/oranda-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/eugencowie/oranda/releases/assets/943591519"
 provenance = "github-attestations"
 
-[tools."github:axodotdev/oranda"."platforms.macos-arm64"]
-checksum = "sha256:0c2361627b4ce922cfc6c607b1760576692ef2c2c36834c5bb61e26854ecbded"
-url = "https://github.com/axodotdev/oranda/releases/download/v0.6.5/oranda-aarch64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/axodotdev/oranda/releases/assets/184755892"
+[tools."github:eugencowie/oranda"."platforms.macos-arm64"]
+checksum = "sha256:85d9d75f6ca0542b6c7e4ed39a05842a63c223d4444af23a58290a34ea108af2"
+url = "https://github.com/eugencowie/oranda/releases/download/v0.6.6/oranda-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/eugencowie/oranda/releases/assets/943591388"
 provenance = "github-attestations"
 
-[tools."github:axodotdev/oranda"."platforms.macos-x64"]
-checksum = "sha256:8a786557aeece0bcc7e06b7be7d5ebb757cf9943a85bbcf2be2801efb1ac1611"
-url = "https://github.com/axodotdev/oranda/releases/download/v0.6.5/oranda-x86_64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/axodotdev/oranda/releases/assets/184755903"
+[tools."github:eugencowie/oranda"."platforms.macos-x64"]
+checksum = "sha256:8b9177c8dbadf1593500548e0f9361393d5ba2d9bcbaebf4ff60b2b7b79c3604"
+url = "https://github.com/eugencowie/oranda/releases/download/v0.6.6/oranda-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/eugencowie/oranda/releases/assets/943591451"
 provenance = "github-attestations"
 
-[tools."github:axodotdev/oranda"."platforms.windows-x64"]
-checksum = "sha256:fa42627ae135a203bc08893401c8548419730f93aced4b594af88266e11a7e50"
-url = "https://github.com/axodotdev/oranda/releases/download/v0.6.5/oranda-x86_64-pc-windows-msvc.tar.gz"
-url_api = "https://api.github.com/repos/axodotdev/oranda/releases/assets/184755906"
+[tools."github:eugencowie/oranda"."platforms.windows-x64"]
+checksum = "sha256:da6208096c92a513606bf5a6a11f6c71dec97d90c4c9eb1a30e8f674ded97021"
+url = "https://github.com/eugencowie/oranda/releases/download/v0.6.6/oranda-x86_64-pc-windows-msvc.tar.gz"
+url_api = "https://api.github.com/repos/eugencowie/oranda/releases/assets/943591489"
 provenance = "github-attestations"
 
 [[tools.jactionlint]]

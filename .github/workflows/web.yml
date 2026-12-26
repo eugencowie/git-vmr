@@ -76,7 +76,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@v5.2.9
         with:
-          install_args: rust mr-boxington github:axodotdev/oranda node
+          install_args: rust mr-boxington github:eugencowie/oranda node
 
       # If you use any mdbook plugins, here's the place to install them!
 
@@ -84,6 +84,9 @@ jobs:
       #
       # This will write all output to ./target/public/ (including copying mdbook's output to there).
       - name: Run oranda
+        env:
+          # Lets oranda fetch releases directly from GitHub instead of through axo's proxy
+          GITHUB_TOKEN: ${{ github.token }}
         run: mise run site
 
       - name: Upload Pages artifact
