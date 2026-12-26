@@ -1,9 +1,9 @@
 [tools]
+arbitre = "latest"
 cargo-dist = "0.33.0" # keep in sync with cargo-dist-version in Cargo.toml
 gh = "latest"
 git-cliff = "latest"
 "github:eugencowie/oranda" = "latest"
-jactionlint = "latest"
 mr-boxington = "latest"
 node = "latest"
 pandoc = "latest"
@@ -43,7 +43,7 @@ run = ["mise run format --check", "mbx clippy --all-targets", "mbx test"]
 [tasks."check:workflows"]
 hide = true
 description = "Check GitHub Actions workflows"
-run = "jactionlint"
+run = "arbitre"
 
 [tasks.bench]
 description = "Run benchmarks using real repositories (approx. 5 GB)"
