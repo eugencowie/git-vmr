@@ -45,7 +45,7 @@ on:
   #
   # This reads nothing from the triggering run: it checks out main and rebuilds
   # from there.
-  # jactionlint ignore=dangerous-triggers
+  # arbitre ignore=dangerous-triggers
   workflow_run:
     workflows: ["Release assets"]
     types:
