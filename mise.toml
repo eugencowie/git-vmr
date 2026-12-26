@@ -2,7 +2,7 @@
 cargo-dist = "0.33.0" # keep in sync with cargo-dist-version in Cargo.toml
 gh = "latest"
 git-cliff = "latest"
-"github:axodotdev/oranda" = "latest"
+"github:eugencowie/oranda" = "latest"
 jactionlint = "latest"
 mr-boxington = "latest"
 node = "latest"
