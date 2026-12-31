@@ -473,26 +473,28 @@ fn version_flag_prints_package_version()
 }
 
 #[test]
-fn init_skips_repos_the_root_repo_ignores()
+fn init_declares_repos_the_root_repo_ignores()
 {
-    // Arrange
+    // Arrange: a parent repo ignores the repos inside it, or embeds them
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    child_repo(tmp.path(), "backend", None);
-    child_repo(tmp.path(), "local", None);
-    fs::write(tmp.path().join(".gitignore"), "local/\n")
+    for name in ["api", "backend", "web"]
+    {
+        child_repo(tmp.path(), name, None);
+    }
+    fs::write(tmp.path().join(".gitignore"), "/api/\nweb/\n")
         .expect("failed to write .gitignore");
 
     // Act
-    git_vmr()
-        .current_dir(tmp.path())
-        .arg("init")
-        .assert()
-        .success()
-        .stderr("warning: skipped 'local': the root repo ignores it\n");
+    git_vmr().current_dir(tmp.path()).arg("init").assert().success().stderr(
+        "hint: 'api', 'web' were already ignored; to keep one out of the \
+             VMR, use 'git vmr rm --cached <path>'\n"
+    );
 
     // Assert
     assert_eq!(
         read(&tmp.path().join(".gitvmr")),
-        "[repo.backend]\npath = \"backend\"\n"
+        "[repo.api]\npath = \"api\"\n\n\
+         [repo.backend]\npath = \"backend\"\n\n\
+         [repo.web]\npath = \"web\"\n"
     );
 }

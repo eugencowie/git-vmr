@@ -99,6 +99,7 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
     let membership = Membership::read(&target_dir, &Manifest::default())?;
     let mut editor = ManifestEditor::new();
     let mut declared = Vec::new();
+    let mut ignored = Vec::new();
     let unignored = IgnoreFiles::read(&target_dir)?
         .unignored(git, membership.undeclared().iter().map(String::as_str))?;
     for name in membership.undeclared()
@@ -106,8 +107,6 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
         let candidate = Candidate::assess(git, &membership, name)?;
         let reason = match candidate.declarable()
         {
-            Ok(_) if !unignored.contains(&name.as_str()) =>
-                "the root repo ignores it".to_owned(),
             Ok(Declarable { declaration, warning }) =>
             {
                 editor.declare(&declaration);
@@ -115,11 +114,27 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
                     writeln!(rendered.stdout, "{}", declaration.announcement());
                 rendered.stderr.extend(warning);
                 declared.push(declaration.path);
+                if !unignored.contains(&name.as_str())
+                {
+                    ignored.push(name.as_str());
+                }
                 continue;
             }
             Err(reason) => reason
         };
         rendered.stderr.push_str(&skipped(name, &reason));
+    }
+
+    // Mention the declared repos that were ignored: without a manifest, that
+    // can mean a repo of its own as well as one that should stay local
+    if !ignored.is_empty()
+    {
+        let _ = writeln!(
+            rendered.stderr,
+            "hint: '{}' were already ignored; to keep one out of the VMR, use \
+             'git vmr rm --cached <path>'",
+            ignored.join("', '")
+        );
     }
 
     // Write manifest
