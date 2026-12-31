@@ -180,7 +180,6 @@ impl WorktreeRecord
 mod tests
 {
     use super::*;
-    use std::fs;
 
     #[test]
     fn parses_every_kind_of_worktree_record()
@@ -255,7 +254,7 @@ mod tests
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real");
         let link = tmp.path().join("link");
-        fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         // Act + Assert
