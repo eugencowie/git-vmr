@@ -952,7 +952,7 @@ mod combined_tests
         .unwrap_err();
 
         // Assert
-        assert!(format!("{err:#}").contains("child Git repository"));
+        assert!(format!("{err:#}").contains("'scratch' is not declared"));
     }
 }
 

@@ -303,7 +303,7 @@ fn restore_rejects_invalid_paths_before_changing_any_repo()
         .assert()
         .failure()
         .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains("child Git repository"));
+        .stderr(predicate::str::contains("'scratch' is not declared"));
 
     // Assert
     assert_eq!(

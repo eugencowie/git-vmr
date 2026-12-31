@@ -2,8 +2,8 @@ use crate::cli::CliContext;
 use crate::git::{Git, stderr};
 use crate::render::Rendered;
 use crate::vmr::{
-    self, Declaration, Gitignore, Layout, MANIFEST, Manifest, ManifestEditor,
-    Membership, RepoPath, RepoUrl
+    self, Candidate, Gitignore, Layout, MANIFEST, Manifest, ManifestEditor,
+    Membership, RepoPath, TRACKED
 };
 use anyhow::{Context, Result, bail};
 use path_clean::PathClean;
@@ -101,31 +101,21 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
     let mut declared = Vec::new();
     for name in membership.undeclared()
     {
-        match backfill(git, &target_dir, name)?
+        let reason = match Candidate::assess(git, &membership, name)?
         {
-            Backfill::Declare(declaration) =>
+            Candidate::Declarable(declaration) =>
             {
                 editor.declare(&declaration);
-                let without_url = if declaration.url.is_none()
-                {
-                    " without a URL"
-                }
-                else
-                {
-                    ""
-                };
                 let _ =
-                    writeln!(rendered.stdout, "Declared '{name}'{without_url}");
+                    writeln!(rendered.stdout, "{}", declaration.announcement());
                 declared.push(declaration.path);
+                continue;
             }
-            Backfill::Skip(reason) =>
-            {
-                let _ = writeln!(
-                    rendered.stderr,
-                    "warning: skipped '{name}': {reason}"
-                );
-            }
-        }
+            Candidate::Tracked => TRACKED.to_owned(),
+            Candidate::Undeclarable(reason) => reason
+        };
+        let _ =
+            writeln!(rendered.stderr, "warning: skipped '{name}': {reason}");
     }
 
     // Write manifest
@@ -154,41 +144,6 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
     Ok(rendered)
 }
 
-/// What backfilling does with a Git repository found in the target.
-enum Backfill
-{
-    Declare(Declaration),
-    Skip(String)
-}
-
-/// Decides whether the repo at `root/name` can be declared: it needs a
-/// declarable name and a directory the root repo does not already track
-/// files under.
-fn backfill(git: &Git, root: &Path, name: &str) -> Result<Backfill>
-{
-    // Require a declarable name
-    let path = match RepoPath::parse(name.to_owned())
-    {
-        Ok(path) => path,
-        Err(reason) => return Ok(Backfill::Skip(reason))
-    };
-
-    // Require a directory the root repo does not track files under
-    if git.tracks_under(root, name)?
-    {
-        return Ok(Backfill::Skip(
-            "the root repo tracks files under it".to_owned()
-        ));
-    }
-
-    // Declare its origin URL, if it has a non-empty one
-    let url = git
-        .origin_url(&root.join(name))?
-        .and_then(|url| RepoUrl::parse(url).ok());
-
-    Ok(Backfill::Declare(Declaration { name: name.to_owned(), path, url }))
-}
-
 impl Git
 {
     /// Makes `dir` a Git repository unless it already is one.
@@ -208,21 +163,5 @@ impl Git
         }
 
         Ok(())
-    }
-
-    /// Whether the root repo tracks anything at or under `path` — a
-    /// directory both repos would claim, since ignore rules do not untrack
-    /// files.
-    fn tracks_under(&self, root: &Path, path: &str) -> Result<bool>
-    {
-        let tracked = self.stdout(root, [
-            "--literal-pathspecs",
-            "ls-files",
-            "-z",
-            "--",
-            path
-        ])?;
-
-        Ok(!tracked.is_empty())
     }
 }

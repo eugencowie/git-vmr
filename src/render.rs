@@ -52,36 +52,30 @@ pub(crate) fn fail(rendered: Rendered, message: String) -> anyhow::Error
     anyhow::Error::new(Failed { rendered, message })
 }
 
-/// Adds `warnings` to a command's result, after whatever else it reports on
-/// stderr, whether the command succeeded or failed with rendered output.
-pub fn with_warnings(
-    result: Result<Rendered>,
-    warnings: Vec<String>
-) -> Result<Rendered>
+/// Puts `first`, what a command already did or noted, before the result of
+/// the rest of it, whether that succeeded or failed.
+pub fn after(mut first: Rendered, result: Result<Rendered>)
+-> Result<Rendered>
 {
-    // Render warnings
-    let text = warnings
-        .into_iter()
-        .map(|warning| format!("warning: {warning}\n"))
-        .collect::<String>();
-
-    // Add them to the output of either result
-    match result
+    // Take the output and failure message of the rest
+    let (rest, message) = match result
     {
-        Ok(mut rendered) =>
+        Ok(rendered) => (rendered, None),
+        Err(error) => match error.downcast::<Failed>()
         {
-            rendered.stderr.push_str(&text);
-            Ok(rendered)
+            Ok(failed) => (failed.rendered, Some(failed.message)),
+            Err(error) => (Rendered::default(), Some(format!("{error:#}")))
         }
-        Err(error) => Err(match error.downcast::<Failed>()
-        {
-            Ok(mut failed) =>
-            {
-                failed.rendered.stderr.push_str(&text);
-                anyhow::Error::new(failed)
-            }
-            Err(other) => other
-        })
+    };
+
+    // Append it
+    first.stdout.push_str(&rest.stdout);
+    first.stderr.push_str(&rest.stderr);
+    first.pager = rest.pager;
+    match message
+    {
+        None => Ok(first),
+        Some(message) => Err(fail(first, message))
     }
 }
 

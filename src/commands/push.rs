@@ -21,7 +21,11 @@ pub fn run(
 
     // Warn that clones will lack child repos declared without a URL,
     // whether or not the push succeeded: pushing is when a VMR is shared
-    render::with_warnings(result, incomplete_declarations(workspace)?)
+    let warnings = Rendered {
+        stderr: incomplete_declarations(workspace)?.concat(),
+        ..Rendered::default()
+    };
+    render::after(warnings, result)
 }
 
 /// A warning for each child repo that has a remote but no manifest URL. One
@@ -43,8 +47,8 @@ fn incomplete_declarations(workspace: &Workspace) -> Result<Vec<String>>
             git.skip_without_remote(repo).is_ok_and(|skip| skip.is_none());
         Ok(has_remote.then(|| {
             format!(
-                "'{}' has no URL in .gitvmr, so clones of this VMR won't \
-                 include it",
+                "warning: '{}' has no URL in .gitvmr, so clones of this VMR \
+                 won't include it\n",
                 repo.path
             )
         }))

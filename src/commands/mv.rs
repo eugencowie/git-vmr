@@ -57,6 +57,18 @@ struct MoveOutcomes
 fn mv(workspace: &Workspace, args: &MvArgs) -> Result<MoveOutcomes>
 {
     // Route all operands before moving anything
+    // Refuse to move a child repo itself, which its manifest entry, ignore
+    // line and linked worktrees would all have to follow
+    if let Some(child) =
+        args.sources.iter().find_map(|source| workspace.child_root(source))
+    {
+        bail!(
+            "error: moving child repo '{child}' is not supported yet\n\
+             hint: edit its path in .gitvmr and .gitignore, then move the \
+             directory"
+        );
+    }
+
     let git = workspace.git();
     let sources = args
         .sources

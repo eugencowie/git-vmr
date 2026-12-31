@@ -1,14 +1,37 @@
 use crate::cli::CliContext;
-use crate::render::Rendered;
+use crate::render::{self, Rendered};
 use crate::workspace::{AggregatePolicy, Scope, Workspace};
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 pub fn run(
-    workspace: &Workspace,
+    workspace: Workspace,
     _context: &CliContext,
     args: &RmArgs
 ) -> Result<Rendered>
 {
+    // Split off the child repos to undeclare
+    let mut undeclared = Vec::<String>::new();
+    let mut paths = Vec::new();
+    for path in &args.paths
+    {
+        match workspace.child_root(path)
+        {
+            Some(child) if args.options.cached =>
+            {
+                if !undeclared.iter().any(|path| path == child)
+                {
+                    undeclared.push(child.to_owned());
+                }
+            }
+            Some(child) => bail!(
+                "error: '{child}' is a child repo\n\
+                 hint: use 'git vmr rm --cached' to undeclare it, then delete \
+                 its directory"
+            ),
+            None => paths.push(path.clone())
+        }
+    }
+
     // Aggregate path removal requires explicit recursive intent
     let aggregate = if args.options.recursive
     {
@@ -20,12 +43,71 @@ pub fn run(
             "error: cannot remove VMR root without -r".to_owned()
         )
     };
+    let scope = Scope::Paths { paths, aggregate };
+
+    // Route the other paths before undeclaring, so one bad path changes
+    // nothing
+    if let Some(repo) = workspace
+        .routed(scope.clone())?
+        .into_iter()
+        .find(|repo| undeclared.contains(&repo.path))
+    {
+        bail!(
+            "error: cannot undeclare '{0}' and remove paths inside it at once",
+            repo.path
+        );
+    }
+
+    // Undeclare child repos
+    let report =
+        undeclare_report(&workspace, &undeclared, args.options.dry_run);
+    let workspace = if args.options.dry_run
+    {
+        workspace
+    }
+    else
+    {
+        workspace.undeclare(&undeclared)?
+    };
 
     // Remove routed paths in each owning member repo
-    workspace.run_routed(
-        Scope::Paths { paths: args.paths.to_vec(), aggregate },
-        |git, repo, repo_paths| git.rm(repo, repo_paths, &args.options)
-    )
+    let result = workspace.run_routed(scope, |git, repo, repo_paths| {
+        git.rm(repo, repo_paths, &args.options)
+    });
+
+    render::after(report, result)
+}
+
+/// Reports undeclaring the child repos at `paths`, with a hint about the
+/// directories that leaves behind.
+fn undeclare_report(
+    workspace: &Workspace,
+    paths: &[String],
+    dry_run: bool
+) -> Rendered
+{
+    // Report each child repo
+    let verb = if dry_run { "Would undeclare" } else { "Undeclared" };
+    let stdout = paths
+        .iter()
+        .map(|path| format!("{verb} '{path}'\n"))
+        .collect::<String>();
+
+    // Mention what `add -A` does with directories still there
+    let left_behind =
+        workspace.children().iter().any(|repo| paths.contains(&repo.path));
+    let stderr = if left_behind && !dry_run
+    {
+        "hint: its directory is still there, so 'git vmr add -A' will declare \
+         it again unless you delete or ignore it\n"
+            .to_owned()
+    }
+    else
+    {
+        String::new()
+    };
+
+    Rendered { stdout, stderr, ..Rendered::default() }
 }
 
 use crate::git::report::{

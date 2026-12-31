@@ -14,7 +14,7 @@ A VMR is a plain directory outside Git whose child repos are discovered by scann
 - Membership changes are ordinary root-repo commits, made by *declaring* and *undeclaring*:
   - `git vmr add` declares undeclared, unignored repos at the top level of the VMR root — explicitly (`add x`, `add x/file`) or implicitly when its scope covers them (`add -A`) — and then stages as usual over the resulting membership.
   - `git vmr rm --cached <child root>` undeclares a child, leaving its directory on disk. **BREAKING** plain `rm` on a child root is refused with a hint (today `rm -r backend` deletes every tracked file in `backend`).
-- **BREAKING** `mv` refuses a child root as source or destination; renaming child repos is a follow-up.
+- **BREAKING** `mv` refuses a child root as a source; renaming child repos is a follow-up. Moving files into a child root still works.
 - `git vmr init` runs `git init` if needed, writes the manifest, and backfills it from Git repositories already in the directory using each one's `origin` (repos without one are declared without a URL). This is the upgrade path for existing VMRs. Committing is left to the user.
 - **BREAKING** `git vmr clone <url>` clones the root repo and then every declared child repo, like `git clone --recurse-submodules`. `git vmr clone` with no URL, inside a VMR, clones declared-but-missing child repos (e.g. after a pull adds one); `pull` never clones silently.
 - **BREAKING** Worktree roots are linked worktrees of the root repo, each governed by its own checked-out manifest. The separate marker file disappears.
@@ -27,7 +27,7 @@ A VMR is a plain directory outside Git whose child repos are discovered by scann
 - `init`: creates the root repo and manifest and backfills from existing repos, replacing `.gitvmr/config` creation.
 - `clone`: builds the whole VMR instead of delegating to `git clone`; with no URL, clones missing children.
 - `add`, `rm`: declaring and undeclaring; the root repo is a routing target.
-- `mv`: refuses child roots.
+- `mv`: refuses child roots as sources.
 - `foreach`: runs in the root repo, with the member environment.
 - `worktree`: worktree roots are root-repo worktrees; the marker lifecycle is replaced by the root repo's worktree lifecycle.
 - Output: member repo labels (`.` for the root repo), ordering, and aggregation scope.
@@ -107,16 +107,16 @@ A declaration's URL becomes optional, reversing steps 1 and 3 where they require
 
 `add` and `rm --cached` run in two stages: membership changes first, then fan-out over the resulting workspace.
 
-- **Stage 1** computes and validates every declaration or undeclaration before writing anything, writes the manifest entries and `.gitignore` lines, and moves the workspace to the new membership in memory — a consuming `declare(changes) -> Workspace` — rather than re-reading the disk. It also adds `.gitvmr` and `.gitignore` to the root repo's pathspecs.
-- **Stage 2** is the ordinary fan-out over the resulting membership; the root stages the manifest and ignore edits in its single `git add`, alongside anything else routed to it.
+- **Stage 1** computes and validates every declaration or undeclaration before writing anything, writes the manifest entries and `.gitignore` lines, and moves the workspace to the new membership in memory — a consuming `declare(changes) -> Workspace` — rather than re-reading the disk. It then stages `.gitvmr` and `.gitignore` in the root repo with a `git add` of its own, so options such as `--chmod` never reach them.
+- **Stage 2** is the ordinary fan-out over the resulting membership; when `add` stages the whole root repo, it excludes the child repos and any undeclared repo left out, which git would otherwise embed: those not ignored, or all of them under `-f`.
 - **What `add` declares.** Top-level repos only; deeper ones are left to git's own behavior (embed plus git's warning) until nesting is supported.
   - Explicit: `add backend` declares `backend` and stages all of its changes; `add backend/file` declares it and stages that file. Name = path; URL from `origin`, omitted if there is none. Adding an already declared child repo never changes its URL (ADR 0005).
-  - Implicit: a scope covering undeclared, unignored repos (`add -A`) declares them all and stages each one's changes.
+  - Implicit: a scope covering undeclared, unignored repos (`add -A`) declares them all and stages each one's changes. A repo whose directory the root repo already tracks files under is left undeclared with a warning, and its files are staged in the root repo, as git does.
   - Ignored repos are never declared implicitly — ignoring is how a repo stays local. Explicitly adding into one fails ("`scratch` is ignored and not declared") unless `-f` is given, which declares it.
-- **What `rm --cached` undeclares.** Only an exact child root: it removes the `[repo.<name>]` table and the exact `/path/` line, and stage 2 runs over the reduced membership. `rm --cached backend/file` stays an ordinary in-child removal; aggregate `rm --cached -r .` undeclares nothing. Output notes that the directory remains and will be declared again by `add -A` unless deleted or ignored — the same as git's `rm --cached` then `add -A`.
-- **Overlap.** Declaring refuses, using the check built for `init` in step 1, a path the root repo tracks anything under (`git ls-files -- <path>`), since ignore rules do not untrack files and both repos would claim the directory. Hand-edited manifests are not checked: workspace open runs no overlap check.
-- **Refusals.** Plain `rm` on a child root is refused with a hint. `mv` refuses a child root as source or destination ("moving child repos is not supported yet; edit the manifest path and move the directory") — a real rename must also repair the moved repo's linked worktrees.
-- **Reporting.** Each declaration is a success message on the root repo ("declared `x`"); `-n` reports "would declare `x`" / "would undeclare `x`", writes nothing in stage 1, and dry-runs stage 2 in the to-be-declared repos, which already exist on disk.
+- **What `rm --cached` undeclares.** Only an exact child root, cloned or not: it removes the `[repo.<name>]` table and the exact `/path/` line, and stage 2 runs over the reduced membership. `rm --cached backend/file` stays an ordinary in-child removal; aggregate `rm --cached -r .` undeclares nothing. Output notes that the directory remains and will be declared again by `add -A` unless deleted or ignored — the same as git's `rm --cached` then `add -A`.
+- **Overlap.** Declaring a repo by name refuses, using the check built for `init` in step 1, a path the root repo tracks anything under (`git ls-files -- <path>`), since ignore rules do not untrack files and both repos would claim the directory. Hand-edited manifests are not checked: workspace open runs no overlap check.
+- **Refusals.** Plain `rm` on a child root is refused with a hint. `mv` refuses a child root as a source, with a hint to edit its path and move the directory — a real rename must also repair the moved repo's linked worktrees.
+- **Reporting.** Each declaration prints "Declared 'x'", as `init` does, and each undeclaration "Undeclared 'x'". `rm -n` reports "Would undeclare 'x'", writes nothing in stage 1, and dry-runs stage 2. `add` has no `-n`.
 - **Partial failure.** If stage 2 fails somewhere, the declarations stand and the failure reports as usual; re-running converges. No rollback.
 - Staging `.gitvmr` and `.gitignore` whole also stages unrelated unstaged edits in them, as `git submodule add` does with `.gitmodules`.
 

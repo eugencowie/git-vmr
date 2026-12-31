@@ -1,4 +1,4 @@
-use super::{Declaration, Manifest, Repo};
+use super::{Declaration, Manifest, Repo, RepoKind};
 use crate::git::git_style_path;
 use anyhow::{Context, Result, bail};
 use std::path::{Component, Path, PathBuf};
@@ -116,6 +116,80 @@ impl Membership
             undeclared,
             nested: Box::new(nested)
         }
+    }
+
+    /// The membership once `declarations`, of repos that are on disk, have
+    /// joined the manifest.
+    pub fn declare(mut self, declarations: &[Declaration]) -> Membership
+    {
+        // Make them member repos
+        let children = declarations
+            .iter()
+            .map(|declaration| {
+                Repo::child(&self.repos[0].absolute_path, declaration)
+            })
+            .collect::<Vec<_>>();
+        self.repos.extend(children);
+        self.repos.sort();
+
+        // They are no longer undeclared
+        self.undeclared.retain(|name| {
+            !declarations.iter().any(|declaration| declares(declaration, name))
+        });
+
+        self
+    }
+
+    /// The membership once the child repos at `paths`, cloned or missing,
+    /// have left the manifest.
+    pub fn undeclare(mut self, paths: &[String]) -> Membership
+    {
+        // Those on disk become undeclared repos
+        let (removed, kept) =
+            self.repos.into_iter().partition(|repo| paths.contains(&repo.path));
+        self.repos = kept;
+        self.undeclared.extend(removed.into_iter().map(|repo: Repo| repo.path));
+        self.undeclared.sort();
+
+        // The rest were only declared
+        self.missing.retain(|declaration| {
+            !paths.iter().any(|path| declares(declaration, path))
+        });
+
+        self
+    }
+
+    /// The path of the child repo the manifest calls `name`, cloned or not.
+    pub fn path_named(&self, name: &str) -> Option<&str>
+    {
+        let cloned =
+            self.children().iter().filter_map(|repo| match &repo.kind
+            {
+                RepoKind::Child { name: own, .. } if own == name =>
+                    Some(repo.path.as_str()),
+                RepoKind::Child { .. } | RepoKind::Root => None
+            });
+        let missing = self
+            .missing
+            .iter()
+            .filter(|declaration| declaration.name == name)
+            .map(|declaration| declaration.path.as_str());
+        cloned.chain(missing).next()
+    }
+
+    /// The path of the child repo, cloned or not, whose root directory is
+    /// `path`, relative to the VMR root.
+    pub fn child_root(&self, path: &Path) -> Option<&str>
+    {
+        self.children()
+            .iter()
+            .map(|repo| repo.path.as_str())
+            .chain(
+                self.missing
+                    .iter()
+                    .map(|declaration| declaration.path.as_str())
+            )
+            .find(|child| Path::new(child) == path)
     }
 
     /// The root repo, which owns every path outside the child repos.
@@ -448,6 +522,36 @@ mod tests
                 path: PathBuf::from(repo_path)
             });
         }
+    }
+
+    #[test]
+    fn declaring_and_undeclaring_move_repos_between_the_lists()
+    {
+        // Arrange: `api` is missing, `scratch` undeclared
+        let paths = |membership: &Membership| {
+            membership
+                .members()
+                .iter()
+                .map(|repo| repo.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let declarations = manifest(&["scratch"]).declarations().to_vec();
+
+        // Act
+        let declared = membership().declare(&declarations);
+
+        // Assert
+        assert_eq!(paths(&declared), [".", "backend", "frontend", "scratch"]);
+        assert!(declared.undeclared().is_empty());
+
+        // Act
+        let undeclared =
+            declared.undeclare(&["api".to_owned(), "backend".to_owned()]);
+
+        // Assert
+        assert_eq!(paths(&undeclared), [".", "frontend", "scratch"]);
+        assert_eq!(undeclared.undeclared(), ["backend"]);
+        assert!(undeclared.missing().is_empty());
     }
 
     #[test]

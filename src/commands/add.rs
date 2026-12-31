@@ -1,10 +1,12 @@
 use crate::cli::CliContext;
-use crate::render::Rendered;
-use crate::workspace::{AggregatePolicy, Scope, Workspace};
-use anyhow::Result;
+use crate::render::{self, Rendered};
+use crate::vmr::{Candidate, Classification, Declaration, TRACKED};
+use crate::workspace::{AggregatePolicy, RepoKind, Scope, Workspace};
+use anyhow::{Result, bail};
+use std::collections::BTreeSet;
 
 pub fn run(
-    workspace: &Workspace,
+    workspace: Workspace,
     _context: &CliContext,
     args: &AddArgs
 ) -> Result<Rendered>
@@ -22,18 +24,208 @@ pub fn run(
         }
     };
 
-    // Stage routed paths in each owning member repo
+    // Declare the undeclared repos the scope covers
+    let plan = DeclarePlan::build(&workspace, args)?;
+    let workspace = workspace.declare(&plan.declarations)?;
+
+    // Report the declarations even if staging fails: they stand
+    let result = stage(&workspace, scope, &plan, &args.options);
+    render::after(plan.report, result)
+}
+
+/// Stages routed paths in each owning member repo, keeping other repos out of
+/// the root repo.
+fn stage(
+    workspace: &Workspace,
+    scope: Scope,
+    plan: &DeclarePlan,
+    options: &AddOptions
+) -> Result<Rendered>
+{
+    // Find what to keep out of the root repo when staging all of it
+    let excluded = if plan.covers_all
+    {
+        embeddable(workspace, &plan.left_out, options.force)?
+    }
+    else
+    {
+        Vec::new()
+    };
+
+    // Stage paths
     workspace.run_routed(scope, |git, repo, repo_paths| {
-        git.add(repo, repo_paths, &args.options)
+        git.add(repo, repo_paths, options, &excluded)
     })
+}
+
+/// Pathspecs excluding the repos that staging the whole root repo would
+/// embed in it: child repos and the undeclared repos `left_out`, unless they
+/// are ignored. Forcing stages ignored files too, so it excludes them all;
+/// otherwise git rejects a pathspec that names an ignored path.
+fn embeddable(
+    workspace: &Workspace,
+    left_out: &[String],
+    force: bool
+) -> Result<Vec<OsString>>
+{
+    // Find the repos that git would not pass over
+    let repos = workspace
+        .children()
+        .iter()
+        .map(|repo| repo.path.as_str())
+        .chain(left_out.iter().map(String::as_str));
+    let embeddable = if force
+    {
+        repos.collect::<Vec<_>>()
+    }
+    else
+    {
+        workspace.unignored(repos)?
+    };
+
+    // Exclude them by their exact names
+    Ok(embeddable
+        .into_iter()
+        .map(|path| OsString::from(format!(":(exclude,literal){path}")))
+        .collect())
+}
+
+/// What `add` does with the undeclared repos its scope covers.
+#[derive(Default)]
+struct DeclarePlan
+{
+    /// Whether the scope covers the whole VMR.
+    covers_all: bool,
+    declarations: Vec<Declaration>,
+    /// Undeclared repos to keep out of the root repo, which `git add` would
+    /// otherwise embed there.
+    left_out: Vec<String>,
+    /// The declarations made and the repos skipped.
+    report: Rendered
+}
+
+impl DeclarePlan
+{
+    /// Plans every declaration before anything is written, so one bad path
+    /// changes nothing.
+    fn build(workspace: &Workspace, args: &AddArgs) -> Result<DeclarePlan>
+    {
+        // Find the undeclared repos named by a path, and whether the scope
+        // covers the rest by being the whole VMR
+        let mut named = BTreeSet::new();
+        let mut covers_all = args.paths.is_empty();
+        for path in &args.paths
+        {
+            match workspace.classify(path)?
+            {
+                Classification::Undeclared { name, .. } =>
+                {
+                    named.insert(name.to_owned());
+                }
+                Classification::Member(repo, path) =>
+                    covers_all |=
+                        repo.kind == RepoKind::Root && path == Path::new("."),
+                Classification::ChildRoot(_) =>
+                {}
+            }
+        }
+
+        // Find those the root repo ignores
+        let unignored = workspace
+            .unignored(workspace.undeclared().iter().map(String::as_str))?;
+
+        // Plan each one
+        let mut plan = DeclarePlan { covers_all, ..DeclarePlan::default() };
+        for name in workspace.undeclared()
+        {
+            let is_ignored = !unignored.contains(&name.as_str());
+            if named.contains(name)
+            {
+                if is_ignored && !args.options.force
+                {
+                    bail!(
+                        "error: '{name}' is ignored and not declared\n\
+                         hint: use -f to declare it"
+                    );
+                }
+                plan.declare_named(workspace.candidate(name)?, name)?;
+            }
+            else if covers_all
+            {
+                plan.cover(workspace.candidate(name)?, name, is_ignored);
+            }
+        }
+
+        Ok(plan)
+    }
+
+    /// Declares a repo the user named, or fails.
+    fn declare_named(&mut self, candidate: Candidate, name: &str)
+    -> Result<()>
+    {
+        let reason = match candidate
+        {
+            Candidate::Declarable(declaration) =>
+            {
+                self.declare(declaration);
+                return Ok(());
+            }
+            Candidate::Tracked => TRACKED.to_owned(),
+            Candidate::Undeclarable(reason) => reason
+        };
+        bail!("error: cannot declare '{name}': {reason}");
+    }
+
+    /// Declares a repo the scope only covers, or leaves it undeclared:
+    /// silently if it is ignored, which is how a repo stays local, otherwise
+    /// with a warning.
+    fn cover(&mut self, candidate: Candidate, name: &str, is_ignored: bool)
+    {
+        // Declare it, or keep it out of the root repo unless its files
+        // already belong there
+        let reason = match candidate
+        {
+            Candidate::Declarable(declaration) if !is_ignored =>
+            {
+                self.declare(declaration);
+                return;
+            }
+            Candidate::Tracked => TRACKED.to_owned(),
+            Candidate::Declarable(_) =>
+            {
+                self.left_out.push(name.to_owned());
+                return;
+            }
+            Candidate::Undeclarable(reason) =>
+            {
+                self.left_out.push(name.to_owned());
+                reason
+            }
+        };
+
+        // Warn about leaving it undeclared
+        if !is_ignored
+        {
+            let _ = writeln!(
+                self.report.stderr,
+                "warning: skipped '{name}': {reason}"
+            );
+        }
+    }
+
+    fn declare(&mut self, declaration: Declaration)
+    {
+        let _ = writeln!(self.report.stdout, "{}", declaration.announcement());
+        self.declarations.push(declaration);
+    }
 }
 
 use crate::git::report::{FailureReport, SuccessReport, command_result};
 use crate::git::{Git, GitCommandResult};
 use crate::vmr::Repo;
 use std::ffi::OsString;
-use std::fmt::{Display, Formatter};
-use std::path::PathBuf;
+use std::fmt::{Display, Formatter, Write};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,15 +325,26 @@ fn add_args(options: &AddOptions) -> Vec<OsString>
 
 impl Git
 {
+    /// Stages `paths` in `repo`. The root repo, whole, contains every child
+    /// repo, so staging it leaves out the pathspecs `excluded`.
     fn add(
         &self,
         repo: &Repo,
         paths: &[PathBuf],
-        options: &AddOptions
+        options: &AddOptions,
+        excluded: &[OsString]
     ) -> GitCommandResult
     {
-        let output =
-            self.path_output(&repo.absolute_path, add_args(options), paths)?;
+        // Exclude other repos when staging the whole root repo
+        let mut args = add_args(options);
+        if repo.kind == RepoKind::Root
+            && paths.iter().any(|path| path == Path::new("."))
+        {
+            args.extend_from_slice(excluded);
+        }
+
+        // Run git add
+        let output = self.path_output(&repo.absolute_path, args, paths)?;
 
         command_result(
             repo,
@@ -179,7 +382,7 @@ mod tests
         let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
-        let result = run(&workspace, &cli_context(tmp.path()), &AddArgs {
+        let result = run(workspace, &cli_context(tmp.path()), &AddArgs {
             options: AddOptions { all: true, force: false, chmod: None },
             paths: vec![]
         });
@@ -215,7 +418,7 @@ mod tests
         let paths = vec![PathBuf::from("backend/src/main.rs")];
 
         // Act
-        let result = run(&workspace, &cli_context(tmp.path()), &AddArgs {
+        let result = run(workspace, &cli_context(tmp.path()), &AddArgs {
             options: AddOptions { all: false, force: false, chmod: None },
             paths
         });

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 /// The declared per-command rule for what happens when a user-supplied
 /// path resolves to the aggregate path: allowed to expand across the
 /// workspace, or denied with a command-supplied message.
+#[derive(Clone)]
 pub enum AggregatePolicy
 {
     Allow,
@@ -16,6 +17,7 @@ pub enum AggregatePolicy
 /// What a path-taking command operates over: explicit paths with a
 /// declared aggregate policy, or the entire VMR chosen deliberately via
 /// the aggregate path.
+#[derive(Clone)]
 pub enum Scope
 {
     Paths
@@ -165,18 +167,36 @@ impl<'a> Router<'a>
                 Ok(vec![(repo.clone(), path)]),
             Classification::ChildRoot(repo) =>
                 Ok(vec![(repo.clone(), PathBuf::from("."))]),
-            Classification::Undeclared { .. } => bail!(
-                "error: '{}' is not owned by a child Git repository",
-                target.display()
+            Classification::Undeclared { name, .. } => bail!(
+                "error: '{name}' is not declared; use 'git vmr add' to declare \
+                 it"
             )
         }
+    }
+
+    /// The path of the child repo, cloned or not, whose root directory a
+    /// user-supplied path names.
+    pub fn child_root(&self, path: &Path) -> Option<&'a str>
+    {
+        let target = self.target(path);
+        let relative = target.strip_prefix(self.root()).ok()?;
+        self.membership.child_root(relative)
+    }
+
+    /// Classifies a user-supplied path by what owns it, without routing it
+    /// into a member repo.
+    pub fn classify_path(&self, path: &Path) -> Result<Classification<'a>>
+    {
+        self.classify(&self.target(path)).with_context(|| {
+            format!("error: failed to route '{}'", path.display())
+        })
     }
 
     /// Classifies a target by what owns it: a member repo, or an undeclared
     /// repo, with the path relative to it, or a child root itself. Fails
     /// for a target outside the VMR, inside a missing child repo, or inside
     /// a Git repository nested below the first level.
-    pub fn classify(&self, target: &Path) -> Result<Classification<'a>>
+    fn classify(&self, target: &Path) -> Result<Classification<'a>>
     {
         // Ensure path stays inside the VMR root
         let relative = target.strip_prefix(self.root()).with_context(|| {
@@ -455,7 +475,7 @@ mod tests
                 .expect_err("path should fail");
 
             // Assert
-            assert!(format!("{err:#}").contains("child Git repository"));
+            assert!(format!("{err:#}").contains("'scratch' is not declared"));
         }
     }
 

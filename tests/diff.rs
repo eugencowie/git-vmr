@@ -139,7 +139,7 @@ fn diff_errors_on_a_path_inside_an_undeclared_repo()
         .assert()
         .failure()
         .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains("child Git repository"));
+        .stderr(predicate::str::contains("'scratch' is not declared"));
 }
 
 #[test]

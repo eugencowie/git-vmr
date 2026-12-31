@@ -368,7 +368,7 @@ fn mv_rejects_invalid_ownership_before_moving()
     for (source, destination, message) in [
         ("../outside.txt", "backend/outside.txt", "outside virtual monorepo"),
         ("backend/src/main.rs", "../outside.txt", "outside virtual monorepo"),
-        ("backend/src/main.rs", "scratch/main.rs", "child Git repository"),
+        ("backend/src/main.rs", "scratch/main.rs", "'scratch' is not declared"),
         ("backend/src/main.rs", "vendor/lib/main.rs", "nested Git repository"),
         (".", "backend/all", "VMR root aggregate")
     ]
@@ -515,7 +515,7 @@ fn mv_rejects_multi_source_preflight_failures_before_moving()
         ),
         (
             vec!["mv", "backend/src/a.rs", "scratch/b.rs", "tools/archive"],
-            "child Git repository"
+            "'scratch' is not declared"
         ),
         (
             vec![
@@ -571,4 +571,36 @@ fn mv_same_repo_git_failure_reports_repo_context()
 
     assert!(backend.join("untracked.rs").exists());
     assert_eq!(staged_status(&backend), "");
+}
+
+#[test]
+fn mv_refuses_a_child_root_as_source()
+{
+    for destination in ["services", "frontend"]
+    {
+        // Arrange
+        let tmp = tempfile::tempdir().expect("failed to create temp dir");
+        init_vmr(tmp.path(), &["backend", "frontend"]);
+        for name in ["backend", "frontend"]
+        {
+            init_repo(&tmp.path().join(name));
+            commit_file(&tmp.path().join(name), "README.md");
+        }
+
+        // Act
+        git_vmr()
+            .current_dir(tmp.path())
+            .args(["mv", "backend", destination])
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(
+                "error: moving child repo 'backend' is not supported yet\n\
+                 hint: edit its path in .gitvmr and .gitignore, then move the \
+                 directory\n"
+            );
+
+        // Assert
+        assert!(tmp.path().join("backend/README.md").exists());
+    }
 }

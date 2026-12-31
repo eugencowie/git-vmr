@@ -1,3 +1,4 @@
+mod candidate;
 mod gitignore;
 mod manifest;
 mod membership;
@@ -5,6 +6,7 @@ mod repo;
 mod url;
 
 use anyhow::{Context, Result, anyhow, bail};
+pub use candidate::{Candidate, TRACKED};
 pub use gitignore::Gitignore;
 pub use manifest::{Declaration, Manifest, ManifestEditor, RepoPath};
 pub use membership::{Classification, Membership};

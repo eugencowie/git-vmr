@@ -66,9 +66,74 @@ impl Gitignore
             let _ = writeln!(self.text, "{}", Gitignore::line(path));
         }
 
-        // Write file
+        self.write()
+    }
+
+    /// Removes the lines that ignore the child repos at `paths`, keeping the
+    /// rest of the file as it is, and writes the file if any was removed.
+    pub fn unignore<'p>(
+        mut self,
+        paths: impl IntoIterator<Item = &'p str>
+    ) -> Result<()>
+    {
+        // Drop their lines
+        let lines = paths.into_iter().map(Gitignore::line).collect::<Vec<_>>();
+        let kept = self
+            .text
+            .split_inclusive('\n')
+            .filter(|line| !lines.iter().any(|own| own == line.trim_end()))
+            .collect::<String>();
+        if kept == self.text
+        {
+            return Ok(());
+        }
+
+        self.text = kept;
+        self.write()
+    }
+
+    fn write(&self) -> Result<()>
+    {
         fs::write(&self.path, &self.text).with_context(|| {
             format!("fatal: failed to write '{}'", self.path.display())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    #[test]
+    fn unignoring_removes_only_the_exact_lines()
+    {
+        // Arrange: a mix of line endings, and patterns that only resemble ours
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".gitignore");
+        fs::write(&path, "*.log\r\n/api/\r\n/api/x/\napi/\n/web/\n/api/")
+            .unwrap();
+
+        // Act
+        Gitignore::read(tmp.path()).unignore(["api"]).unwrap();
+
+        // Assert
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "*.log\r\n/api/x/\napi/\n/web/\n"
+        );
+    }
+
+    #[test]
+    fn unignoring_an_unlisted_path_writes_nothing()
+    {
+        // Arrange
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Act
+        Gitignore::read(tmp.path()).unignore(["api"]).unwrap();
+
+        // Assert
+        assert!(!tmp.path().join(".gitignore").exists());
     }
 }

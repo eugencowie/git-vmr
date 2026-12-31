@@ -193,7 +193,6 @@ fn add_rejects_invalid_paths_before_staging_any_repo()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &["backend"]);
-    init_repo(&tmp.path().join("scratch"));
     fs::create_dir(tmp.path().join("vendor")).expect("failed to create dir");
     init_repo(&tmp.path().join("vendor/lib"));
     let backend = tmp.path().join("backend");
@@ -201,15 +200,6 @@ fn add_rejects_invalid_paths_before_staging_any_repo()
     commit_file(&backend, "README.md");
     fs::write(backend.join("src.rs"), "changed\n")
         .expect("failed to write file");
-
-    git_vmr()
-        .current_dir(tmp.path())
-        .args(["add", "backend/src.rs", "scratch/notes.md"])
-        .assert()
-        .failure()
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains("child Git repository"));
-    assert_eq!(staged_names(&backend), "");
 
     git_vmr()
         .current_dir(tmp.path())
@@ -399,14 +389,13 @@ fn add_flags_reject_invalid_paths_before_staging_any_repo()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &["backend"]);
-    init_repo(&tmp.path().join("scratch"));
     let backend = tmp.path().join("backend");
     init_repo(&backend);
     commit_file(&backend, "src.rs");
 
     for args in [
-        vec!["add", "--force", "backend/src.rs", "scratch/notes.md"],
-        vec!["add", "-A", "backend/src.rs", "scratch/notes.md"],
+        vec!["add", "--force", "backend/src.rs", "../outside.txt"],
+        vec!["add", "-A", "backend/src.rs", "../outside.txt"],
         vec!["add", "--chmod=+x", "../outside.sh"]
     ]
     {
@@ -420,4 +409,300 @@ fn add_flags_reject_invalid_paths_before_staging_any_repo()
             .stdout(predicate::str::is_empty());
         assert_eq!(staged_names(&backend), "");
     }
+}
+
+/// A VMR with one commit in its root repo and no child repos declared.
+fn empty_vmr() -> tempfile::TempDir
+{
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &[]);
+    tmp
+}
+
+/// An undeclared repo at `vmr/name` holding an untracked `notes.md`, with
+/// `origin` as its remote if given.
+fn undeclared_repo(vmr: &Path, name: &str, origin: Option<&str>)
+{
+    let repo = vmr.join(name);
+    init_repo(&repo);
+    if let Some(origin) = origin
+    {
+        git(&repo, ["remote", "add", "origin", origin]);
+    }
+    fs::write(repo.join("notes.md"), "notes\n").expect("failed to write file");
+}
+
+fn read(path: &Path) -> String
+{
+    fs::read_to_string(path).expect("failed to read file")
+}
+
+#[test]
+fn add_declares_an_undeclared_repo_and_stages_its_changes()
+{
+    // Arrange: a hand-edited manifest, with `backend` already declared
+    let tmp = empty_vmr();
+    let kept = "# Services\n[repo.backend]\npath = \"backend\" # main\n";
+    fs::write(tmp.path().join(".gitvmr"), kept).expect("failed to write");
+    fs::write(tmp.path().join(".gitignore"), "/backend/\n*.log")
+        .expect("failed to write .gitignore");
+    init_repo(&tmp.path().join("backend"));
+    undeclared_repo(tmp.path(), "scratch", Some("../scratch.git"));
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "scratch"])
+        .assert()
+        .success()
+        .stdout("Declared 'scratch'\n")
+        .stderr(predicate::str::is_empty());
+
+    // Assert
+    assert_eq!(
+        read(&tmp.path().join(".gitvmr")),
+        format!(
+            "{kept}\n[repo.scratch]\npath = \"scratch\"\nurl = \
+             \"../scratch.git\"\n"
+        )
+    );
+    assert_eq!(
+        read(&tmp.path().join(".gitignore")),
+        "/backend/\n*.log\n/scratch/\n"
+    );
+    assert_eq!(staged_names(tmp.path()), ".gitignore\n.gitvmr");
+    assert_eq!(staged_names(&tmp.path().join("scratch")), "notes.md");
+}
+
+#[test]
+fn add_of_a_path_inside_an_undeclared_repo_stages_only_that_path()
+{
+    // Arrange: no origin, so no URL to declare
+    let tmp = empty_vmr();
+    undeclared_repo(tmp.path(), "scratch", None);
+    fs::write(tmp.path().join("scratch/other.md"), "other\n")
+        .expect("failed to write file");
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path().join("scratch"))
+        .args(["add", "notes.md"])
+        .assert()
+        .success()
+        .stdout("Declared 'scratch' without a URL\n")
+        .stderr(predicate::str::is_empty());
+
+    // Assert
+    assert_eq!(
+        read(&tmp.path().join(".gitvmr")),
+        "[repo.scratch]\npath = \"scratch\"\n"
+    );
+    assert_eq!(staged_names(&tmp.path().join("scratch")), "notes.md");
+}
+
+#[test]
+fn add_all_declares_every_undeclared_repo_that_is_not_ignored()
+{
+    for args in [["add", "-A"].as_slice(), &["add", "."], &["add", "-Af"]]
+    {
+        // Arrange: `backend` is declared, `local` ignored
+        let tmp = tempfile::tempdir().expect("failed to create temp dir");
+        init_vmr(tmp.path(), &["backend"]);
+        fs::write(tmp.path().join(".gitignore"), "/backend/\nlocal/\n")
+            .expect("failed to write .gitignore");
+        init_repo(&tmp.path().join("backend"));
+        commit_file(&tmp.path().join("backend"), "README.md");
+        undeclared_repo(tmp.path(), "local", None);
+        commit_file(&tmp.path().join("local"), "README.md");
+        undeclared_repo(tmp.path(), "api", None);
+        undeclared_repo(tmp.path(), "web", Some("../web.git"));
+        fs::write(tmp.path().join("README.md"), "root\n")
+            .expect("failed to write file");
+
+        // Act
+        git_vmr()
+            .current_dir(tmp.path())
+            .args(args)
+            .assert()
+            .success()
+            .stdout("Declared 'api' without a URL\nDeclared 'web'\n")
+            .stderr(predicate::str::is_empty());
+
+        // Assert: no repo is embedded in the root repo
+        assert_eq!(
+            staged_names(tmp.path()),
+            ".gitignore\n.gitvmr\nREADME.md",
+            "{args:?}"
+        );
+        assert_eq!(staged_names(&tmp.path().join("api")), "notes.md");
+        assert_eq!(staged_names(&tmp.path().join("web")), "notes.md");
+        assert_eq!(staged_names(&tmp.path().join("local")), "");
+    }
+}
+
+#[test]
+fn add_all_never_embeds_a_child_repo_the_root_repo_does_not_ignore()
+{
+    // Arrange
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["backend"]);
+    fs::write(tmp.path().join(".gitignore"), "")
+        .expect("failed to write .gitignore");
+    init_repo(&tmp.path().join("backend"));
+    commit_file(&tmp.path().join("backend"), "README.md");
+
+    // Act
+    git_vmr().current_dir(tmp.path()).args(["add", "-A"]).assert().success();
+
+    // Assert
+    assert_eq!(staged_names(tmp.path()), ".gitignore");
+}
+
+#[test]
+fn add_declares_an_ignored_repo_only_when_forced()
+{
+    // Arrange
+    let tmp = empty_vmr();
+    fs::write(tmp.path().join(".gitignore"), "local/\n")
+        .expect("failed to write .gitignore");
+    undeclared_repo(tmp.path(), "local", None);
+
+    // Act + Assert: refused, writing nothing
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "local"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            "error: 'local' is ignored and not declared\n\
+             hint: use -f to declare it\n"
+        );
+    assert_eq!(read(&tmp.path().join(".gitvmr")), "");
+
+    // Act + Assert: forced
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "-f", "local"])
+        .assert()
+        .success()
+        .stdout("Declared 'local' without a URL\n");
+    assert_eq!(staged_names(&tmp.path().join("local")), "notes.md");
+}
+
+#[test]
+fn add_leaves_a_repo_whose_directory_the_root_repo_tracks_undeclared()
+{
+    // Arrange: `vendor` became a repo after the root repo tracked it
+    let tmp = empty_vmr();
+    commit_file(tmp.path(), "vendor/lib.rs");
+    git(&tmp.path().join("vendor"), ["init", "--quiet"]);
+    fs::write(tmp.path().join("vendor/lib.rs"), "changed\n")
+        .expect("failed to write file");
+
+    // Act + Assert: naming it fails
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "vendor"])
+        .assert()
+        .failure()
+        .stderr(
+            "error: cannot declare 'vendor': the root repo tracks files under \
+             it\n"
+        );
+
+    // Act + Assert: covering it warns, and stages it in the root repo as git
+    // does
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "-A"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            "warning: skipped 'vendor': the root repo tracks files under it\n"
+        );
+    assert_eq!(staged_names(tmp.path()), "vendor/lib.rs");
+}
+
+#[test]
+fn add_refuses_a_repo_whose_name_another_declaration_uses()
+{
+    // Arrange: the name `web` declares the child repo at `frontend`
+    let tmp = empty_vmr();
+    let manifest = "[repo.web]\npath = \"frontend\"\n";
+    fs::write(tmp.path().join(".gitvmr"), manifest).expect("failed to write");
+    undeclared_repo(tmp.path(), "web", None);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "web"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "error: cannot declare 'web': .gitvmr already uses that name for \
+             'frontend'\n"
+        ));
+
+    // Assert
+    assert_eq!(read(&tmp.path().join(".gitvmr")), manifest);
+}
+
+#[test]
+fn add_declares_nothing_when_another_path_is_invalid()
+{
+    // Arrange
+    let tmp = empty_vmr();
+    undeclared_repo(tmp.path(), "scratch", None);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "scratch", "../outside.txt"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty());
+
+    // Assert
+    assert_eq!(read(&tmp.path().join(".gitvmr")), "");
+    assert_eq!(staged_names(tmp.path()), "");
+}
+
+#[test]
+fn add_never_changes_the_url_of_a_declared_repo()
+{
+    // Arrange: `backend` now points at a fork
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["backend"]);
+    undeclared_repo(tmp.path(), "backend", Some("git@host:fork/backend.git"));
+    let manifest = read(&tmp.path().join(".gitvmr"));
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "backend"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty());
+
+    // Assert
+    assert_eq!(read(&tmp.path().join(".gitvmr")), manifest);
+}
+
+#[test]
+fn add_still_reports_declarations_when_staging_fails()
+{
+    // Arrange
+    let tmp = empty_vmr();
+    undeclared_repo(tmp.path(), "scratch", None);
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "scratch/missing.md"])
+        .assert()
+        .failure()
+        .stdout("Declared 'scratch' without a URL\n")
+        .stderr(predicate::str::contains("missing.md"));
 }

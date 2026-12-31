@@ -2,8 +2,8 @@ use super::RepoUrl;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt;
 use std::path::{Component, Path};
+use std::{fmt, mem};
 use toml::Spanned;
 use toml_edit::{DocumentMut, Item, Table, value};
 
@@ -23,6 +23,17 @@ pub struct Declaration
     /// Where to clone it from. A child repo without one is a member like any
     /// other, but clones of the VMR lack it.
     pub url: Option<RepoUrl>
+}
+
+impl Declaration
+{
+    /// How a command reports declaring the child repo.
+    pub fn announcement(&self) -> String
+    {
+        let without_url =
+            if self.url.is_none() { " without a URL" } else { "" };
+        format!("Declared '{}'{without_url}", self.path)
+    }
 }
 
 impl Manifest
@@ -89,12 +100,35 @@ impl ManifestEditor
     /// An empty manifest.
     pub fn new() -> Self
     {
-        // An implicit `[repo]` table writes no header, so an empty manifest
-        // is an empty file
-        let mut document = DocumentMut::new();
-        let mut repos = Table::new();
-        repos.set_implicit(true);
-        document.insert("repo", Item::Table(repos));
+        ManifestEditor::with_repo_table(DocumentMut::new())
+    }
+
+    /// The manifest `text`, which must be valid TOML.
+    pub fn parse(text: &str) -> Result<Self>
+    {
+        Ok(ManifestEditor::with_repo_table(text.parse()?))
+    }
+
+    /// Makes `repo` a table to add `[repo.<name>]` tables under, whether
+    /// `document` lacks it or spells it inline or with dotted keys.
+    fn with_repo_table(mut document: DocumentMut) -> Self
+    {
+        // Convert it to a table
+        let repos = document.entry("repo").or_insert_with(toml_edit::table);
+        if !repos.is_table()
+        {
+            let converted = mem::take(repos).into_table().unwrap_or_default();
+            *repos = Item::Table(converted);
+        }
+
+        // Write no `[repo]` header unless it holds something itself, so an
+        // empty manifest is an empty file
+        if let Some(repos) = repos.as_table_mut()
+        {
+            repos.set_implicit(true);
+            repos.set_dotted(false);
+        }
+
         ManifestEditor { document }
     }
 
@@ -114,14 +148,26 @@ impl ManifestEditor
         }
 
         // Add it under `[repo]`
+        self.repos().insert(&declaration.name, Item::Table(table));
+    }
+
+    /// Removes the table declaring the child repo at `path`.
+    pub fn undeclare(&mut self, path: &str)
+    {
+        self.repos().retain(|_, declaration| {
+            declaration.get("path").and_then(Item::as_str) != Some(path)
+        });
+    }
+
+    fn repos(&mut self) -> &mut Table
+    {
         self.document["repo"]
             .as_table_mut()
             .expect("the repo table is created with the editor")
-            .insert(&declaration.name, Item::Table(table));
     }
 
     /// Whether the manifest declares no child repos.
-    pub fn is_empty(&self) -> bool
+    fn is_empty(&self) -> bool
     {
         self.document["repo"].as_table().is_none_or(Table::is_empty)
     }
@@ -131,7 +177,9 @@ impl fmt::Display for ManifestEditor
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
     {
-        write!(f, "{}", self.document)
+        // Undeclaring the first child repo leaves the blank line that
+        // separated the second
+        f.write_str(self.document.to_string().trim_start_matches('\n'))
     }
 }
 
@@ -286,6 +334,54 @@ mod tests
         // Assert
         assert_eq!(text, "[repo.scratch]\npath = \"scratch\"\n");
         assert_eq!(manifest.declarations()[0].url, None);
+    }
+
+    #[test]
+    fn editor_adds_to_and_removes_from_every_spelling_of_the_repo_table()
+    {
+        for text in [
+            "",
+            "# Services\n[repo.api] # main\npath = \"api\"\n# end\n",
+            "[repo]\n[repo.api]\npath = \"api\"\n",
+            "[repo]\napi = { path = \"api\" }\n",
+            "[repo]\napi.path = \"api\"\n",
+            "repo.api.path = \"api\"\n",
+            "repo = { api = { path = \"api\" } }\n"
+        ]
+        {
+            // Arrange
+            let mut editor = ManifestEditor::parse(text).unwrap();
+            let before = Manifest::parse(text).unwrap();
+
+            // Act: declare a child repo, then undeclare the first one
+            editor.declare(&declaration("web", "web", "../web.git"));
+            let declared = Manifest::parse(&editor.to_string()).unwrap();
+            editor.undeclare("api");
+            let undeclared = Manifest::parse(&editor.to_string()).unwrap();
+
+            // Assert
+            let web = declaration("web", "web", "../web.git");
+            let mut expected = before.declarations;
+            expected.push(web.clone());
+            assert_eq!(declared.declarations, expected, "{text}");
+            assert_eq!(undeclared.declarations, [web], "{text}");
+        }
+    }
+
+    #[test]
+    fn editor_keeps_the_text_it_does_not_edit()
+    {
+        // Arrange
+        let api = "[repo.api]\npath = \"api\"\n";
+        let web = "# The site\n[repo.web]\npath   =   'web' # odd spacing\n";
+        let mut editor =
+            ManifestEditor::parse(&format!("{api}\n{web}")).unwrap();
+
+        // Act
+        editor.undeclare("api");
+
+        // Assert
+        assert_eq!(editor.to_string(), web);
     }
 
     #[test]

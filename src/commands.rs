@@ -124,7 +124,7 @@ impl Command
                 }
 
                 // Run command
-                command.run(&workspace, context)
+                command.run(workspace, context)
             }
         }
     }
@@ -134,57 +134,56 @@ impl WorkspaceCommand
 {
     fn run(
         &self,
-        workspace: &Workspace,
+        workspace: Workspace,
         context: &CliContext
     ) -> Result<Rendered>
     {
+        // Add and rm take the workspace, since they can change its membership
+        let opened = &workspace;
         match self
         {
             WorkspaceCommand::Add(args) => add::run(workspace, context, args),
 
-            WorkspaceCommand::Mv(args) => mv::run(workspace, context, args),
+            WorkspaceCommand::Mv(args) => mv::run(opened, context, args),
 
             WorkspaceCommand::Restore(args) =>
-                restore::run(workspace, context, args),
+                restore::run(opened, context, args),
 
             WorkspaceCommand::Rm(args) => rm::run(workspace, context, args),
 
-            WorkspaceCommand::Status => status::run(workspace, context),
+            WorkspaceCommand::Status => status::run(opened, context),
 
-            WorkspaceCommand::Diff(args) => diff::run(workspace, context, args),
+            WorkspaceCommand::Diff(args) => diff::run(opened, context, args),
 
             WorkspaceCommand::Branch(args) =>
-                branch::run(workspace, context, args),
+                branch::run(opened, context, args),
 
             WorkspaceCommand::Commit(args) =>
-                commit::run(workspace, context, args),
+                commit::run(opened, context, args),
 
-            WorkspaceCommand::Merge(args) =>
-                merge::run(workspace, context, args),
+            WorkspaceCommand::Merge(args) => merge::run(opened, context, args),
 
             WorkspaceCommand::Rebase(args) =>
-                rebase::run(workspace, context, args),
+                rebase::run(opened, context, args),
 
-            WorkspaceCommand::Reset(args) =>
-                reset::run(workspace, context, args),
+            WorkspaceCommand::Reset(args) => reset::run(opened, context, args),
 
             WorkspaceCommand::Switch(args) =>
-                switch::run(workspace, context, args),
+                switch::run(opened, context, args),
 
-            WorkspaceCommand::Tag(args) => tag::run(workspace, context, args),
+            WorkspaceCommand::Tag(args) => tag::run(opened, context, args),
 
-            WorkspaceCommand::Fetch(args) =>
-                fetch::run(workspace, context, args),
+            WorkspaceCommand::Fetch(args) => fetch::run(opened, context, args),
 
-            WorkspaceCommand::Pull(args) => pull::run(workspace, context, args),
+            WorkspaceCommand::Pull(args) => pull::run(opened, context, args),
 
-            WorkspaceCommand::Push(args) => push::run(workspace, context, args),
+            WorkspaceCommand::Push(args) => push::run(opened, context, args),
 
             WorkspaceCommand::Worktree { command } =>
-                worktree::run(workspace, context, command),
+                worktree::run(opened, context, command),
 
             WorkspaceCommand::Foreach(args) =>
-                foreach::run(workspace, context, args),
+                foreach::run(opened, context, args),
         }
     }
 }

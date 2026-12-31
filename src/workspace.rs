@@ -1,8 +1,9 @@
+mod declaring;
 mod routing;
 
 use crate::git::{Git, GitCommandResult, stderr};
 use crate::render::{self, Rendered};
-use crate::vmr::{Gitignore, Manifest, Membership, Vmr};
+use crate::vmr::{Classification, Gitignore, Manifest, Membership, Vmr};
 pub use crate::vmr::{Repo, RepoKind};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
@@ -13,7 +14,8 @@ use std::path::{Path, PathBuf};
 /// A VMR opened by one command: the working dir it was opened from and its
 /// member repos at that moment, held fixed for the duration of the command,
 /// plus the means to run git across them. The disk can change mid-command;
-/// the workspace cannot.
+/// the workspace cannot, except by declaring and undeclaring, which consume
+/// it.
 pub struct Workspace<'a>
 {
     git: &'a Git,
@@ -74,6 +76,23 @@ impl<'a> Workspace<'a>
     pub fn children(&self) -> &[Repo]
     {
         self.membership.children()
+    }
+
+    /// The names of the Git repositories at the VMR root that the manifest
+    /// does not declare, sorted.
+    pub fn undeclared(&self) -> &[String]
+    {
+        self.membership.undeclared()
+    }
+
+    /// Those of `paths`, directories at the VMR root, that the root repo does
+    /// not ignore.
+    pub fn unignored<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p str>
+    ) -> Result<Vec<&'p str>>
+    {
+        unignored(self.git, self.root(), paths)
     }
 
     /// Runs a git operation in every member repo in parallel, then renders
@@ -156,6 +175,26 @@ impl<'a> Workspace<'a>
             .collect())
     }
 
+    /// The member repos the scope routes to, failing as running in it would.
+    pub fn routed(&self, scope: Scope) -> Result<Vec<Repo>>
+    {
+        Ok(self.router().route(scope)?.into_keys().collect())
+    }
+
+    /// Classifies a user-supplied path by what owns it, for commands that
+    /// treat an undeclared repo as more than an error.
+    pub fn classify(&self, path: &Path) -> Result<Classification<'_>>
+    {
+        self.router().classify_path(path)
+    }
+
+    /// The path of the child repo, cloned or not, whose root directory a
+    /// user-supplied path names.
+    pub fn child_root(&self, path: &Path) -> Option<&str>
+    {
+        self.router().child_root(path)
+    }
+
     /// Routes a single operand to its owning member repo. Single-operand
     /// routing always denies the aggregate path: one operand cannot expand
     /// to many member repos.
@@ -234,7 +273,8 @@ fn load_warnings(
     warnings
 }
 
-/// The declared child repo paths the root repo does not ignore. A
+/// Those of `paths`, directories at the VMR root, that the root repo does
+/// not ignore. A
 /// `.gitignore` line that git-vmr would write settles a path without
 /// spawning git; only the rest go through one `git check-ignore`, so
 /// hand-written patterns still count.
