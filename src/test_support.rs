@@ -10,14 +10,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-/// A child repo value at `path`, named `path` too, for exercising git ops
-/// directly.
+/// A child repo value at `path`, declared as [`manifest`] declares it, for
+/// exercising git ops directly.
 pub(crate) fn repo(path: &str, absolute_path: impl Into<PathBuf>) -> Repo
 {
     Repo {
         absolute_path: absolute_path.into(),
         path: path.to_owned(),
-        kind: RepoKind::Child { name: path.to_owned() }
+        kind: RepoKind::Child {
+            name: path.to_owned(),
+            url: Some(declared_url(path))
+        }
     }
 }
 
@@ -68,8 +71,14 @@ fn manifest_text(declared: &[&str]) -> String
         editor.declare(&Declaration {
             name: (*path).to_owned(),
             path: RepoPath::parse((*path).to_owned()).unwrap(),
-            url: RepoUrl::parse(format!("../{path}.git")).unwrap()
+            url: Some(declared_url(path))
         });
     }
     editor.to_string()
+}
+
+/// The URL the fixtures declare for the child repo at `path`.
+fn declared_url(path: &str) -> RepoUrl
+{
+    RepoUrl::parse(format!("../{path}.git")).unwrap()
 }

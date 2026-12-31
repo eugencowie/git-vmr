@@ -150,7 +150,7 @@ fn member_environment<'a>(
     let name = match &repo.kind
     {
         RepoKind::Root => ".",
-        RepoKind::Child { name } => name
+        RepoKind::Child { name, .. } => name
     };
 
     // Show the repo relative to the working dir

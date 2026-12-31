@@ -100,6 +100,35 @@ fn status_warns_about_declared_repos_that_are_not_cloned()
 }
 
 #[test]
+fn status_does_not_suggest_cloning_a_missing_repo_without_a_url()
+{
+    // Arrange
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["scratch"]);
+    fs::write(
+        tmp.path().join(".gitvmr"),
+        "[repo.scratch]\npath = \"scratch\"\n"
+    )
+    .expect("failed to write manifest");
+
+    // Act + Assert: status warns
+    git_vmr().current_dir(tmp.path()).arg("status").assert().success().stderr(
+        "warning: 'scratch' declared in .gitvmr but not cloned; there is \
+             no URL to clone them from\n"
+    );
+
+    // Act + Assert: routing into the missing repo fails
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "scratch/file.txt"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "'scratch' is not cloned, and .gitvmr has no URL to clone it from"
+        ));
+}
+
+#[test]
 fn status_warns_about_declared_repos_that_are_not_ignored()
 {
     // Arrange

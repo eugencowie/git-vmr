@@ -52,6 +52,39 @@ pub(crate) fn fail(rendered: Rendered, message: String) -> anyhow::Error
     anyhow::Error::new(Failed { rendered, message })
 }
 
+/// Adds `warnings` to a command's result, after whatever else it reports on
+/// stderr, whether the command succeeded or failed with rendered output.
+pub fn with_warnings(
+    result: Result<Rendered>,
+    warnings: Vec<String>
+) -> Result<Rendered>
+{
+    // Render warnings
+    let text = warnings
+        .into_iter()
+        .map(|warning| format!("warning: {warning}\n"))
+        .collect::<String>();
+
+    // Add them to the output of either result
+    match result
+    {
+        Ok(mut rendered) =>
+        {
+            rendered.stderr.push_str(&text);
+            Ok(rendered)
+        }
+        Err(error) => Err(match error.downcast::<Failed>()
+        {
+            Ok(mut failed) =>
+            {
+                failed.rendered.stderr.push_str(&text);
+                anyhow::Error::new(failed)
+            }
+            Err(other) => other
+        })
+    }
+}
+
 /// The single print choke point: flushes rendered output to the right
 /// streams and reduces the command result to pass or fail.
 pub fn emit(result: Result<Rendered>) -> Result<()>

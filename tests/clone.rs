@@ -1,6 +1,6 @@
 mod common;
 
-use common::{commit_file, git, git_vmr, init_repo};
+use common::{commit_file, git, git_vmr, init_repo, write_commit};
 use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -238,6 +238,32 @@ fn clone_keeps_a_partial_vmr_that_clone_without_a_repository_completes()
         .stdout("Cloned (api)\n")
         .stderr(predicate::str::is_empty());
     assert!(copy.join("api/README.md").is_file());
+}
+
+#[test]
+fn clone_skips_a_child_repo_declared_without_a_url()
+{
+    // Arrange
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let source = root_source(tmp.path(), &[]);
+    write_commit(
+        &source,
+        ".gitvmr",
+        "[repo.scratch]\npath = \"scratch\"\n",
+        "Declare scratch without a URL"
+    );
+    let clones = clone_dir(tmp.path());
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(&clones)
+        .arg("clone")
+        .arg(&source)
+        .arg("copy")
+        .assert()
+        .success()
+        .stdout("no URL declared (scratch)\n");
+    assert!(!clones.join("copy/scratch").exists());
 }
 
 #[test]

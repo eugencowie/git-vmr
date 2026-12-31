@@ -191,20 +191,27 @@ fn load_warnings(
     membership: &Membership
 ) -> Vec<String>
 {
-    // Warn about declared repos that are not cloned
+    // Warn about declared repos that are not cloned, apart from those with
+    // no URL to clone them from
     let mut warnings = Vec::new();
-    if !membership.missing().is_empty()
+    let (cloneable, without_url): (Vec<_>, Vec<_>) = membership
+        .missing()
+        .iter()
+        .partition(|declaration| declaration.url.is_some());
+    for (missing, advice) in [
+        (cloneable, "run 'git vmr clone' to clone them"),
+        (without_url, "there is no URL to clone them from")
+    ]
     {
-        warnings.push(format!(
-            "{} declared in .gitvmr but not cloned; run 'git vmr clone' to \
-             clone them",
-            quoted_list(
-                membership
-                    .missing()
-                    .iter()
-                    .map(|declaration| declaration.path.as_str())
-            )
-        ));
+        if !missing.is_empty()
+        {
+            let paths =
+                missing.iter().map(|declaration| declaration.path.as_str());
+            warnings.push(format!(
+                "{} declared in .gitvmr but not cloned; {advice}",
+                quoted_list(paths)
+            ));
+        }
     }
 
     // Warn about declared repos the root repo does not ignore
@@ -387,8 +394,11 @@ mod tests
     {
         // Arrange
         let tmp = vmr_fixture();
-        fs::write(tmp.path().join(".gitvmr"), "[repo.x]\npath = \"x\"\n")
-            .unwrap();
+        fs::write(
+            tmp.path().join(".gitvmr"),
+            "[repo.x]\npath = \"x\"\nulr = \"u\"\n"
+        )
+        .unwrap();
         let git = Git::with(ScriptedFake::new());
 
         // Act
@@ -401,7 +411,7 @@ mod tests
         // Assert
         let message = format!("{err:#}");
         assert!(message.starts_with("fatal: invalid manifest"), "{message}");
-        assert!(message.contains("missing field `url`"), "{message}");
+        assert!(message.contains("unknown field `ulr`"), "{message}");
     }
 
     #[test]

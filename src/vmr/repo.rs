@@ -1,4 +1,4 @@
-use super::Declaration;
+use super::{Declaration, RepoUrl};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -13,15 +13,17 @@ pub struct Repo
     pub kind: RepoKind
 }
 
-/// Which kind of member repo a repo is. Only diff, foreach, and
-/// worktrees branch on it.
+/// Which kind of member repo a repo is, and what the manifest says of a child
+/// repo beyond its path. Only diff, foreach, push, and worktrees branch on
+/// it.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RepoKind
 {
     Root,
     Child
     {
-        name: String
+        name: String,
+        url: Option<RepoUrl>
     }
 }
 
@@ -43,7 +45,10 @@ impl Repo
         Repo {
             absolute_path: root.join(declaration.path.as_str()),
             path: declaration.path.to_string(),
-            kind: RepoKind::Child { name: declaration.name.clone() }
+            kind: RepoKind::Child {
+                name: declaration.name.clone(),
+                url: declaration.url.clone()
+            }
         }
     }
 }

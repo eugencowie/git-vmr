@@ -2,7 +2,7 @@ use crate::cli::{CliContext, SilentError};
 use crate::git::report::{
     FailureReport, Streams, SuccessReport, command_result
 };
-use crate::git::{Git, GitCommandResult, failure_message};
+use crate::git::{Git, GitCommandResult, failure_message, skip_message};
 use crate::render::{self, Rendered};
 use crate::vmr::{Declaration, Membership, Repo, RootUrl, Vmr};
 use anyhow::{Result, anyhow, bail};
@@ -85,7 +85,7 @@ fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
 
     // Read the root repo's URL, which relative URLs resolve against
     let root_url = RootUrl::read_for(
-        missing.iter().map(|declaration| &declaration.url),
+        missing.iter().filter_map(|declaration| declaration.url.as_ref()),
         || git.origin_url(vmr.path())
     )?;
 
@@ -206,9 +206,16 @@ impl Git
         root_url: &RootUrl
     ) -> GitCommandResult
     {
-        // Resolve URL
+        // Skip a child repo declared without a URL
         let repo = Repo::child(root, declaration);
-        let url = match root_url.resolve(&declaration.url)
+        let Some(url) = &declaration.url
+        else
+        {
+            return Ok(skip_message(&repo.path, "no URL declared".to_owned()));
+        };
+
+        // Resolve URL
+        let url = match root_url.resolve(url)
         {
             Ok(url) => url,
             Err(error) =>

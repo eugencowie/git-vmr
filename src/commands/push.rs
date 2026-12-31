@@ -14,17 +14,49 @@ pub fn run(
     let results =
         workspace.map(|git, repo| Ok(git.classified_push(repo, args)))?;
 
-    render::outcomes(
+    let result = render::outcomes(
         results.into_iter().flatten().collect(),
         workspace.members().iter().map(|repo| repo.path.as_str())
-    )
+    );
+
+    // Warn that clones will lack child repos declared without a URL,
+    // whether or not the push succeeded: pushing is when a VMR is shared
+    render::with_warnings(result, incomplete_declarations(workspace)?)
+}
+
+/// A warning for each child repo that has a remote but no manifest URL. One
+/// without a remote is already reported as skipped.
+fn incomplete_declarations(workspace: &Workspace) -> Result<Vec<String>>
+{
+    // Find the child repos declared without a URL
+    let without_url = workspace
+        .children()
+        .iter()
+        .filter(|repo| matches!(repo.kind, RepoKind::Child { url: None, .. }))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    // Warn about those that have a remote. Failing to check is no reason to
+    // lose the push's own report, which has the same failure in it
+    let warnings = workspace.map_in(&without_url, |git, repo| {
+        let has_remote =
+            git.skip_without_remote(repo).is_ok_and(|skip| skip.is_none());
+        Ok(has_remote.then(|| {
+            format!(
+                "'{}' has no URL in .gitvmr, so clones of this VMR won't \
+                 include it",
+                repo.path
+            )
+        }))
+    })?;
+    Ok(warnings.into_iter().flatten().collect())
 }
 
 use crate::git::report::{
     FailureReport, OnEmpty, Streams, SuccessReport, command_result
 };
 use crate::git::{Git, GitCommandResult, Head, skip_message, stderr};
-use crate::vmr::Repo;
+use crate::vmr::{Repo, RepoKind};
 use anyhow::bail;
 use std::ffi::OsString;
 use std::path::Path;

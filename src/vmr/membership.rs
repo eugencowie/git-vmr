@@ -191,9 +191,16 @@ impl Membership
         if let Some(declaration) =
             self.missing.iter().find(|declaration| declares(declaration, entry))
         {
+            let path = &declaration.path;
+            if declaration.url.is_none()
+            {
+                bail!(
+                    "error: '{path}' is not cloned, and .gitvmr has no URL to \
+                     clone it from"
+                );
+            }
             bail!(
-                "error: '{}' is not cloned; run 'git vmr clone' to clone it",
-                declaration.path
+                "error: '{path}' is not cloned; run 'git vmr clone' to clone it"
             );
         }
         if let Some(name) =

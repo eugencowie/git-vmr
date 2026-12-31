@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    clone_repo, git, git_command, git_output, git_vmr, init_vmr, write_commit
+    TestVmr, clone_repo, git, git_command, git_output, git_vmr, init_vmr,
+    write_commit
 };
 use predicates::prelude::*;
 use std::fs;
@@ -627,4 +628,46 @@ fn push_uses_nested_working_dir_and_global_c_option_for_discovery()
 
     assert_eq!(head(&backend_remote, "master"), head(&backend, "master"));
     assert_eq!(head(&frontend_remote, "master"), head(&frontend, "master"));
+}
+
+#[test]
+fn push_warns_about_a_child_repo_with_a_remote_but_no_manifest_url()
+{
+    // Arrange: neither child repo has a manifest URL; only `backend` has a
+    // remote
+    let vmr = TestVmr::with_repos(&["backend", "scratch"]);
+    let remote = vmr.sibling("backend.git");
+    init_bare_repo(&remote);
+    git(&vmr.repo("backend"), [
+        "remote",
+        "add",
+        "origin",
+        remote.to_str().expect("remote path should be UTF-8")
+    ]);
+    git(&vmr.repo("backend"), ["tag", "v1"]);
+    fs::write(
+        vmr.path().join(".gitvmr"),
+        "[repo.backend]\npath = \"backend\"\n\n\
+         [repo.scratch]\npath = \"scratch\"\n"
+    )
+    .expect("failed to write manifest");
+    let warning = "warning: 'backend' has no URL in .gitvmr, so clones of \
+                   this VMR won't include it\n";
+
+    // Act + Assert: a push that succeeds
+    git_vmr()
+        .current_dir(vmr.path())
+        .args(["push", "origin", "refs/tags/v1"])
+        .assert()
+        .success()
+        .stderr(warning);
+
+    // Act + Assert: a push that fails
+    fs::remove_dir_all(&remote).expect("failed to remove remote");
+    git_vmr()
+        .current_dir(vmr.path())
+        .args(["push", "origin", "refs/tags/v1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(warning));
 }

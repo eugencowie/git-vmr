@@ -107,7 +107,7 @@ fn init_declares_existing_repos_from_their_origin()
 }
 
 #[test]
-fn init_skips_repos_without_an_origin()
+fn init_declares_repos_without_an_origin_without_a_url()
 {
     // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
@@ -121,16 +121,19 @@ fn init_skips_repos_without_an_origin()
         .assert()
         .success()
         .stdout(predicate::str::contains("Declared 'backend'\n"))
-        .stdout(predicate::str::contains("scratch").not())
-        .stderr("warning: skipped 'scratch': it has no 'origin' remote\n");
+        .stdout(predicate::str::contains("Declared 'scratch' without a URL\n"))
+        .stderr(predicate::str::is_empty());
 
     // Assert
-    assert!(!read(&tmp.path().join(".gitvmr")).contains("scratch"));
-    assert_eq!(read(&tmp.path().join(".gitignore")), "/backend/\n");
+    assert!(
+        read(&tmp.path().join(".gitvmr"))
+            .ends_with("[repo.scratch]\npath = \"scratch\"\n")
+    );
+    assert_eq!(read(&tmp.path().join(".gitignore")), "/backend/\n/scratch/\n");
 }
 
 #[test]
-fn init_skips_repos_whose_origin_url_is_empty()
+fn init_declares_repos_whose_origin_url_is_empty_without_a_url()
 {
     // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
@@ -143,8 +146,8 @@ fn init_skips_repos_whose_origin_url_is_empty()
         .arg("init")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Declared").not())
-        .stderr("warning: skipped 'backend': its 'origin' URL is empty\n");
+        .stdout(predicate::str::contains("Declared 'backend' without a URL\n"))
+        .stderr(predicate::str::is_empty());
 
     // Assert
     git_vmr().current_dir(tmp.path()).arg("status").assert().success();

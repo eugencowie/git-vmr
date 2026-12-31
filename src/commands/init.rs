@@ -106,7 +106,16 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
             Backfill::Declare(declaration) =>
             {
                 editor.declare(&declaration);
-                let _ = writeln!(rendered.stdout, "Declared '{name}'");
+                let without_url = if declaration.url.is_none()
+                {
+                    " without a URL"
+                }
+                else
+                {
+                    ""
+                };
+                let _ =
+                    writeln!(rendered.stdout, "Declared '{name}'{without_url}");
                 declared.push(declaration.path);
             }
             Backfill::Skip(reason) =>
@@ -153,8 +162,8 @@ enum Backfill
 }
 
 /// Decides whether the repo at `root/name` can be declared: it needs a
-/// declarable name, an `origin` URL to declare, and a directory the root
-/// repo does not already track files under.
+/// declarable name and a directory the root repo does not already track
+/// files under.
 fn backfill(git: &Git, root: &Path, name: &str) -> Result<Backfill>
 {
     // Require a declarable name
@@ -164,18 +173,6 @@ fn backfill(git: &Git, root: &Path, name: &str) -> Result<Backfill>
         Err(reason) => return Ok(Backfill::Skip(reason))
     };
 
-    // Require a non-empty origin URL
-    let Some(url) = git.origin_url(&root.join(name))?
-    else
-    {
-        return Ok(Backfill::Skip("it has no 'origin' remote".to_owned()));
-    };
-    let Ok(url) = RepoUrl::parse(url)
-    else
-    {
-        return Ok(Backfill::Skip("its 'origin' URL is empty".to_owned()));
-    };
-
     // Require a directory the root repo does not track files under
     if git.tracks_under(root, name)?
     {
@@ -183,6 +180,11 @@ fn backfill(git: &Git, root: &Path, name: &str) -> Result<Backfill>
             "the root repo tracks files under it".to_owned()
         ));
     }
+
+    // Declare its origin URL, if it has a non-empty one
+    let url = git
+        .origin_url(&root.join(name))?
+        .and_then(|url| RepoUrl::parse(url).ok());
 
     Ok(Backfill::Declare(Declaration { name: name.to_owned(), path, url }))
 }

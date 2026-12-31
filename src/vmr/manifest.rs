@@ -20,7 +20,9 @@ pub struct Declaration
 {
     pub name: String,
     pub path: RepoPath,
-    pub url: RepoUrl
+    /// Where to clone it from. A child repo without one is a member like any
+    /// other, but clones of the VMR lack it.
+    pub url: Option<RepoUrl>
 }
 
 impl Manifest
@@ -102,7 +104,10 @@ impl ManifestEditor
         // Build table, after a blank line unless it is the first
         let mut table = Table::new();
         table.insert("path", value(declaration.path.as_str()));
-        table.insert("url", value(declaration.url.as_str()));
+        if let Some(url) = &declaration.url
+        {
+            table.insert("url", value(url.as_str()));
+        }
         if !self.is_empty()
         {
             table.decor_mut().set_prefix("\n");
@@ -143,7 +148,7 @@ struct RawManifest
 struct RawDeclaration
 {
     path: Spanned<RepoPath>,
-    url: RepoUrl
+    url: Option<RepoUrl>
 }
 
 /// A child repo path: a single directory name directly under the VMR
@@ -209,7 +214,7 @@ mod tests
         Declaration {
             name: name.to_owned(),
             path: RepoPath::parse(path.to_owned()).unwrap(),
-            url: RepoUrl::parse(url.to_owned()).unwrap()
+            url: Some(RepoUrl::parse(url.to_owned()).unwrap())
         }
     }
 
@@ -262,6 +267,25 @@ mod tests
         let message = format!("{err:#}");
         assert!(message.contains("line 3"), "{message}");
         assert!(message.contains("url must not be empty"), "{message}");
+    }
+
+    #[test]
+    fn a_declaration_without_a_url_round_trips()
+    {
+        // Arrange
+        let mut editor = ManifestEditor::new();
+        editor.declare(&Declaration {
+            url: None,
+            ..declaration("scratch", "scratch", "unused")
+        });
+
+        // Act
+        let text = editor.to_string();
+        let manifest = Manifest::parse(&text).unwrap();
+
+        // Assert
+        assert_eq!(text, "[repo.scratch]\npath = \"scratch\"\n");
+        assert_eq!(manifest.declarations()[0].url, None);
     }
 
     #[test]

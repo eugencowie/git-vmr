@@ -19,7 +19,7 @@ The root repo or a child repo — any repository a VMR operation runs across. La
 _Avoid_: repo (unqualified, when the VMR's repos are meant)
 
 **Manifest**:
-The `.gitvmr` file committed in the root repo, declaring each child repo by name, path, and remote URL — no branch, no commit. The name identifies the entry; the path is where the repo lives. Authoritative: a Git repository on disk that the manifest does not declare is not part of the VMR, and a declared one missing from disk is skipped, not an error.
+The `.gitvmr` file committed in the root repo, declaring each child repo by name, path, and, optionally, remote URL — no branch, no commit. The name identifies the entry; the path is where the repo lives; the URL is where clones get it from, so clones of the VMR lack a child repo declared without one. Authoritative: a Git repository on disk that the manifest does not declare is not part of the VMR, and a declared one missing from disk is skipped, not an error.
 _Avoid_: marker, config, lockfile
 
 **Membership**:
