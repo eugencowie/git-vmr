@@ -13,7 +13,6 @@ pub use membership::{Classification, Membership};
 use path_clean::PathClean;
 pub use repo::{Repo, RepoKind};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 pub use url::{RepoUrl, RootUrl};
 
@@ -151,63 +150,6 @@ impl Vmr
         Manifest::parse(&text).with_context(|| {
             format!("fatal: invalid manifest '{}'", path.display())
         })
-    }
-
-    /// Materializes a worktree root: the target directory with a `.gitvmr`
-    /// marker file.
-    pub fn create_worktree_root(target: &Path) -> Result<()>
-    {
-        fs::create_dir_all(target).with_context(|| {
-            format!(
-                "fatal: failed to create worktree target '{}'",
-                target.display()
-            )
-        })?;
-
-        fs::write(target.join(".gitvmr"), "").with_context(|| {
-            format!(
-                "fatal: failed to create VMR marker in '{}'",
-                target.display()
-            )
-        })
-    }
-
-    /// Dissolves a worktree root: removes the marker of either kind, then
-    /// the directory itself if it is empty.
-    pub fn remove_worktree_root(target: &Path) -> Result<()>
-    {
-        let marker = target.join(".gitvmr");
-        if marker.exists()
-        {
-            let removal = if marker.is_dir()
-            {
-                fs::remove_dir(&marker)
-            }
-            else
-            {
-                fs::remove_file(&marker)
-            };
-            removal.with_context(|| {
-                format!(
-                    "fatal: failed to remove VMR marker '{}'",
-                    marker.display()
-                )
-            })?;
-        }
-
-        match fs::remove_dir(target)
-        {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty =>
-                Ok(()),
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "fatal: failed to remove empty worktree directory '{}'",
-                    target.display()
-                )
-            })
-        }
     }
 }
 
@@ -366,80 +308,5 @@ mod tests
                 tmp.path().display()
             )
         );
-    }
-
-    #[test]
-    fn create_worktree_root_materializes_directory_and_marker_file()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("feature");
-
-        // Act
-        Vmr::create_worktree_root(&target).unwrap();
-
-        // Assert
-        assert!(target.is_dir());
-        assert!(target.join(".gitvmr").is_file());
-    }
-
-    #[test]
-    fn remove_worktree_root_removes_marker_file_and_empty_directory()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("feature");
-        Vmr::create_worktree_root(&target).unwrap();
-
-        // Act
-        Vmr::remove_worktree_root(&target).unwrap();
-
-        // Assert
-        assert!(!target.exists());
-    }
-
-    #[test]
-    fn remove_worktree_root_removes_marker_directory()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("feature");
-        fs::create_dir_all(target.join(".gitvmr")).unwrap();
-
-        // Act
-        Vmr::remove_worktree_root(&target).unwrap();
-
-        // Assert
-        assert!(!target.exists());
-    }
-
-    #[test]
-    fn remove_worktree_root_keeps_non_empty_directories()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("feature");
-        Vmr::create_worktree_root(&target).unwrap();
-        fs::write(target.join("keep.txt"), "contents").unwrap();
-
-        // Act
-        Vmr::remove_worktree_root(&target).unwrap();
-
-        // Assert
-        assert!(!target.join(".gitvmr").exists());
-        assert!(target.join("keep.txt").exists());
-    }
-
-    #[test]
-    fn remove_worktree_root_tolerates_missing_target()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-
-        // Act
-        let result = Vmr::remove_worktree_root(&tmp.path().join("missing"));
-
-        // Assert
-        assert!(result.is_ok());
     }
 }

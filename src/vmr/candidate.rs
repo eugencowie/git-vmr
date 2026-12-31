@@ -36,6 +36,15 @@ impl Candidate
             return Ok(Candidate::Tracked);
         }
 
+        // Require a repo other than the root repo, whose worktree roots can
+        // sit inside the VMR too
+        if git.is_worktree_of(&root.join(name), root)?
+        {
+            return Ok(Candidate::Undeclarable(
+                "it is a worktree root of this VMR".to_owned()
+            ));
+        }
+
         // Require a name the manifest accepts and has not given another repo
         let path = match RepoPath::parse(name.to_owned())
         {
@@ -64,6 +73,26 @@ impl Candidate
 
 impl Git
 {
+    /// Whether the repo at `path` is a linked worktree of the one at `root`.
+    fn is_worktree_of(&self, path: &Path, root: &Path) -> Result<bool>
+    {
+        // A linked worktree has a `.git` file
+        if !path.join(".git").is_file()
+        {
+            return Ok(false);
+        }
+
+        // It shares the repository of the worktree it was added from
+        let repository = |dir: &Path| {
+            self.stdout(dir, [
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir"
+            ])
+        };
+        Ok(repository(path)? == repository(root)?)
+    }
+
     /// Whether the root repo tracks anything at or under `path` — a
     /// directory both repos would claim, since ignore rules do not untrack
     /// files.

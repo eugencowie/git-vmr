@@ -97,12 +97,8 @@ The worktree a worktree root holds for one child repo, living at `<root>/<child 
 _Avoid_: linked worktree, sub-worktree
 
 **Materialize / dissolve**:
-The worktree-root lifecycle: materializing adds a linked worktree of the root repo, then a child worktree per child repo; dissolving removes the child worktrees, then the root repo's worktree.
+The worktree-root lifecycle: materializing adds a linked worktree of the root repo, then a child worktree per child repo; dissolving removes the child worktrees, then, only if all of them went, the root repo's worktree.
 _Avoid_: create/cleanup (for this lifecycle)
-
-**Root outcomes**:
-The result of a mutating root operation: one repo outcome per child worktree, plus the root's own fate — dissolved, deliberately kept, or failed to dissolve. Rendered as a single unit; a failed root fate reports as the command's error without discarding child successes.
-_Avoid_: root result, operation epilogue
 
 ### Running git
 

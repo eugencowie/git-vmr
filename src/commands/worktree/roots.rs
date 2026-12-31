@@ -1,14 +1,22 @@
-use crate::git::{Git, GitCommandResult, Head, RepoOutcome, git_path_arg};
-use crate::render::{Rendered, fail, outcomes};
-use crate::vmr::{MANIFEST, Vmr};
+use crate::git::report::{
+    FailureReport, OnEmpty, Streams, SuccessReport, command_result
+};
+use crate::git::{
+    Git, GitCommandResult, Head, RepoOutcome, git_path_arg, git_style_path,
+    skip_message
+};
+use crate::render::{self, Rendered, outcomes};
+use crate::vmr::{Membership, RepoKind, Vmr};
 use crate::workspace::{Repo, Workspace};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use path_clean::PathClean;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-/// One child repo's entry under a worktree root, as gathered for listing.
+/// One member repo's entry under a VMR root, as gathered for listing.
 #[derive(Clone, Eq, PartialEq)]
 pub struct WorktreeRootEntry
 {
@@ -16,74 +24,92 @@ pub struct WorktreeRootEntry
     pub head: Head
 }
 
-/// The root outcomes of a mutating root operation: the per-repo outcomes,
-/// plus the fate of the root itself after them. Dissolving is per-root, not
-/// per-repo, so it travels beside the repo outcomes rather than among them.
-pub struct RootOutcomes
+/// What `worktree remove` does besides removing: how hard it tries, and
+/// whether it deletes the branches the worktrees had checked out.
+pub struct RemoveOptions
 {
-    outcomes: Vec<GitCommandResult>,
-    /// `Err` only when dissolving the root was attempted and failed; a root
-    /// deliberately kept (because a child operation failed) or never subject
-    /// to dissolving (an add) is `Ok`.
-    dissolved: Result<()>,
-    /// The child repos the operation ran over — the scope the outcomes are
-    /// rendered against.
-    scope: Vec<String>
+    pub force: u8,
+    pub branches: BranchFate
 }
 
-impl RootOutcomes
+/// What becomes of a removed worktree's branch.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum BranchFate
 {
-    /// Renders the root outcomes as a single unit: child outcomes against
-    /// the operation's scope, with the root's fate folded into pass/fail.
-    /// A failed root fate becomes the command's error without discarding
-    /// the child successes.
-    pub fn into_rendered(self) -> Result<Rendered>
-    {
-        let rendered =
-            outcomes(self.outcomes, self.scope.iter().map(String::as_str))?;
-
-        match self.dissolved
-        {
-            Ok(()) => Ok(rendered),
-            Err(error) => Err(fail(rendered, format!("{error:#}")))
-        }
-    }
+    Keep,
+    Delete,
+    ForceDelete
 }
 
-/// The worktree roots of one workspace. Owns the layout convention — each
-/// child worktree lives at `<root>/<child repo name>` — and the
-/// materialize → per-child → dissolve lifecycle.
+/// The worktree roots of one VMR: the root repo's worktrees, each holding a
+/// child worktree per child repo at `<root>/<child repo path>`. Owns that
+/// layout and the materialize → move → dissolve lifecycle.
 pub struct WorktreeRoots<'a>
 {
-    workspace: &'a Workspace<'a>
+    git: &'a Git,
+    /// The root repo's worktrees, its main one first.
+    roots: Vec<ListedWorktree>,
+    /// The root repo, where git is run on its worktrees: its main one, as
+    /// the one a command was invoked from may be the one it removes.
+    root_repo: Repo,
+    /// Where each child repo is checked out: the main VMR root, or the VMR
+    /// root the command was invoked from for one declared only there.
+    children: Vec<Repo>
 }
 
 impl<'a> WorktreeRoots<'a>
 {
-    /// The worktree roots of one workspace.
-    pub fn new(workspace: &'a Workspace<'a>) -> Self
+    /// Finds the worktree roots of the VMR that `workspace` opened, from its
+    /// main root or a worktree root.
+    pub fn find(workspace: &'a Workspace<'a>) -> Result<Self>
     {
-        WorktreeRoots { workspace }
+        // List the root repo's worktrees
+        let git = workspace.git();
+        let roots = git.worktree_list(workspace.root())?;
+        let main = main_path(&roots, workspace.root());
+
+        // Take the child repos of the main root, then any others declared
+        // where the command was invoked. The main root's checkout may have no
+        // manifest to read
+        let mut children = Vec::new();
+        if comparable_path(main) != comparable_path(workspace.root())
+            && let Ok(Some(vmr)) = Vmr::at(main)
+            && let Ok(manifest) = vmr.manifest()
+        {
+            children.extend_from_slice(
+                Membership::read(vmr.path(), &manifest)?.children()
+            );
+        }
+        for repo in workspace.children()
+        {
+            if !children.iter().any(|known| name(known) == name(repo))
+            {
+                children.push(repo.clone());
+            }
+        }
+
+        Ok(WorktreeRoots { git, root_repo: Repo::root(main), roots, children })
     }
 
-    /// The scope of a root operation: one child worktree per child repo.
-    fn scope(&self) -> Vec<String>
+    /// How many member repos a complete VMR root holds.
+    pub fn repo_count(&self) -> usize
     {
-        self.workspace.children().iter().map(|repo| repo.path.clone()).collect()
+        self.children.len() + 1
     }
 
-    /// Materializes the root at `target`, then adds one child worktree per
-    /// child repo at `<target>/<repo name>`. With no explicit branch or
-    /// commit-ish, the branch is inferred from the target's basename: each
-    /// child repo checks the inferred branch out if it already has it, and
-    /// creates it otherwise.
+    /// Materializes a worktree root at `target`: a worktree of the root repo,
+    /// then a child worktree for each child repo that worktree's manifest
+    /// declares. With no explicit branch or commit-ish, the branch is
+    /// inferred from the target's basename: each member repo checks the
+    /// inferred branch out if it already has it, and creates it otherwise.
     pub fn add(
         &self,
         target: &Path,
         branch: Option<&str>,
         commit_ish: Option<&str>
-    ) -> Result<RootOutcomes>
+    ) -> Result<Rendered>
     {
+        // Choose what each member repo checks out
         let mode = match (branch, commit_ish)
         {
             (Some(branch), commit_ish) => AddMode::NewBranch {
@@ -102,207 +128,442 @@ impl<'a> WorktreeRoots<'a>
             )
         };
 
-        Vmr::create_worktree_root(target)?;
+        // Add the root repo's worktree, and nothing else if that fails
+        let added = self.git.worktree_add(&self.root_repo, target, &mode);
+        if !succeeded(&added)
+        {
+            let children = self.children.iter().map(|repo| repo.path.as_str());
+            return outcomes(
+                vec![added],
+                children.chain([self.root_repo.path.as_str()])
+            );
+        }
 
-        let outcomes =
-            self.workspace.map_in(self.workspace.children(), |git, repo| {
-                Ok(add_child(git, repo, target, &mode))
-            })?;
+        // Read its manifest, which may differ from the main root's
+        let declarations = match checked_out_manifest(target)
+        {
+            Ok(manifest) => manifest,
+            Err(error) =>
+                return render::after(
+                    outcomes(vec![added], [self.root_repo.path.as_str()])?,
+                    Err(error)
+                ),
+        };
 
-        Ok(RootOutcomes { outcomes, dissolved: Ok(()), scope: self.scope() })
+        // Add a child worktree for each child repo it declares, at the path
+        // it declares, matching by name since paths can differ by branch
+        let children = declarations
+            .par_iter()
+            .map(|declared| {
+                let Some(repo) = self
+                    .children
+                    .iter()
+                    .find(|repo| name(repo) == name(declared))
+                else
+                {
+                    return Ok(skip_message(
+                        &declared.path,
+                        "not cloned".to_owned()
+                    ));
+                };
+                let repo = Repo { path: declared.path.clone(), ..repo.clone() };
+                self.git.worktree_add(&repo, &declared.absolute_path, &mode)
+            })
+            .collect::<Vec<_>>();
+
+        // Report against every member repo of the new root
+        outcomes(
+            [added].into_iter().chain(children).collect(),
+            declarations
+                .iter()
+                .map(|repo| repo.path.as_str())
+                .chain([self.root_repo.path.as_str()])
+        )
     }
 
-    /// Removes the child worktree at `<target>/<repo name>` from every child
-    /// repo, then dissolves the root — but only when every child removal
-    /// succeeded. With `delete` or `force_delete`, each child's branch is
-    /// looked up before its worktree is removed (removal destroys what the
-    /// lookup reads) and deleted afterwards, only where removal succeeded.
+    /// Dissolves the worktree root at `target`: removes its child worktrees,
+    /// then the root repo's worktree, but only when every child removal
+    /// succeeded. Git deletes whatever is left in the directory along with
+    /// that worktree, so anything that would lose work is refused up front.
+    /// Branches are deleted where the removal succeeded.
     pub fn remove(
         &self,
         target: &Path,
-        force: u8,
-        delete: bool,
-        force_delete: bool
-    ) -> Result<RootOutcomes>
+        options: &RemoveOptions
+    ) -> Result<Rendered>
     {
-        let removals =
-            self.workspace.map_in(self.workspace.children(), |git, repo| {
-                // Wrap per-repo errors so map attempts every repository.
-                Ok(remove_child(git, repo, target, force, delete, force_delete))
-            })?;
-
-        let mut all_child_removals_succeeded = true;
-        let mut outcomes = Vec::new();
-        let mut deletion_targets = Vec::new();
-        for removal in removals
+        // Refuse to lose work, before removing anything
+        let root = self.linked_root(target)?;
+        let children = self.child_worktrees(&root.path)?;
+        if root.locked && options.force < 2
         {
-            match removal
-            {
-                Ok(ChildRemoval { repo, branch, result }) =>
-                {
-                    if !matches!(result, Ok(RepoOutcome::Success(_)))
-                    {
-                        all_child_removals_succeeded = false;
-                    }
-                    else if let Some(branch) = branch
-                    {
-                        deletion_targets.push((repo, branch));
-                    }
-
-                    outcomes.push(result);
-                }
-                Err(error) =>
-                {
-                    all_child_removals_succeeded = false;
-                    outcomes.push(Err(error));
-                }
-            }
+            bail!(
+                "fatal: '{}' is locked\n\
+                 hint: use -f -f to remove it anyway, or unlock it first",
+                target.display()
+            );
+        }
+        if options.force == 0
+            && root.path.exists()
+            && self.git.has_changes(&root.path, &children)?
+        {
+            bail!(
+                "fatal: '{}' contains modified or untracked files, use --force \
+                 to delete it",
+                target.display()
+            );
         }
 
-        if delete || force_delete
+        // Remove child worktrees
+        let mut results = children
+            .par_iter()
+            .map(|child| {
+                self.git.worktree_remove(
+                    &child.repo,
+                    &child.worktree.path,
+                    options.force
+                )
+            })
+            .collect::<Vec<_>>();
+
+        // Remove the root repo's worktree once it holds no other
+        if results.iter().all(succeeded)
         {
-            let git = self.workspace.git();
-            let branch_deletions = deletion_targets
+            results.push(self.git.worktree_remove(
+                &self.root_repo,
+                &root.path,
+                options.force
+            ));
+        }
+
+        // Delete the branches of the worktrees that were removed. An unborn
+        // or detached head has none
+        if options.branches != BranchFate::Keep
+        {
+            let force = options.branches == BranchFate::ForceDelete;
+            let deletions = children
+                .iter()
+                .map(|child| (&child.repo, &child.worktree))
+                .chain([(&self.root_repo, root)])
+                .zip(&results)
+                .filter(|(_, result)| succeeded(result))
+                .filter_map(|((repo, worktree), _)| match &worktree.head
+                {
+                    Some(Head::Branch(branch)) => Some((repo, branch)),
+                    Some(Head::Unborn(_) | Head::Detached(_)) | None => None
+                })
+                .collect::<Vec<_>>()
                 .par_iter()
                 .map(|(repo, branch)| {
-                    git.delete_branch(repo, branch, force_delete)
+                    self.git.delete_branch(repo, branch, force)
                 })
                 .collect::<Vec<_>>();
-            outcomes.extend(branch_deletions);
+            results.extend(deletions);
         }
 
-        let dissolved = if all_child_removals_succeeded
-        {
-            Vmr::remove_worktree_root(target)
-        }
-        else
-        {
-            Ok(())
-        };
-
-        Ok(RootOutcomes { outcomes, dissolved, scope: self.scope() })
+        outcomes(results, self.scope(&children))
     }
 
-    /// Moves a worktree root: materializes the destination root, moves every
-    /// child worktree from `<source>/<repo name>` to
-    /// `<destination>/<repo name>`, then dissolves the source root. A source
-    /// with failed child moves is deliberately kept, as is the destination
-    /// for the children that did move.
+    /// Moves the worktree root at `source` to `destination`, or into it if it
+    /// is a directory: moves the root repo's worktree, which carries the
+    /// child worktrees along, then tells each child repo where its worktree
+    /// went. Moving again after that was interrupted finishes it.
     pub fn move_root(
         &self,
         source: &Path,
         destination: &Path,
         force: u8
-    ) -> Result<RootOutcomes>
+    ) -> Result<Rendered>
     {
-        Vmr::create_worktree_root(destination)?;
-
-        let outcomes =
-            self.workspace.map_in(self.workspace.children(), |git, repo| {
-                Ok(git.worktree_move(
-                    repo,
-                    &source.join(&repo.path),
-                    &destination.join(&repo.path),
-                    force
-                ))
-            })?;
-
-        let all_child_moves_succeeded = outcomes
-            .iter()
-            .all(|outcome| matches!(outcome, Ok(RepoOutcome::Success(_))));
-
-        let dissolved = if all_child_moves_succeeded
+        // Resume a move whose child worktrees were not all repaired
+        if !source.exists()
+            && self.linked_root(source).is_err()
+            && self.linked_root(destination).is_ok()
         {
-            Vmr::remove_worktree_root(source)
+            let children = self.child_worktrees(source)?;
+            return outcomes(
+                self.repair(&children, destination),
+                self.scope(&children)
+            );
+        }
+
+        // Refuse to move locked child worktrees, which git would not notice
+        let root = self.linked_root(source)?;
+        let children = self.child_worktrees(&root.path)?;
+        if force < 2
+            && let Some(child) =
+                children.iter().find(|child| child.worktree.locked)
+        {
+            bail!(
+                "fatal: child worktree '{}' is locked\n\
+                 hint: use -f -f to move it anyway, or unlock it first",
+                child.repo.path
+            );
+        }
+
+        // Move into an existing directory, as git does
+        let destination = if destination.is_dir()
+        {
+            destination.join(
+                source
+                    .file_name()
+                    .context("fatal: worktree path must have a basename")?
+            )
         }
         else
         {
-            Ok(())
+            destination.to_path_buf()
         };
 
-        Ok(RootOutcomes { outcomes, dissolved, scope: self.scope() })
+        // Move the root repo's worktree, then repair the child worktrees
+        let moved = self.git.worktree_move(
+            &self.root_repo,
+            &root.path,
+            &destination,
+            force
+        );
+        let mut results = Vec::new();
+        if succeeded(&moved)
+        {
+            results = self.repair(&children, &destination);
+        }
+        results.insert(0, moved);
+
+        outcomes(results, self.scope(&children))
     }
 
-    /// Gathers every child worktree across the workspace and groups it under
-    /// the worktree root (or main VMR root) it belongs to.
+    /// Gathers the heads of every VMR root's member repos: the root repo's
+    /// worktrees, and the child worktrees each one holds.
     pub fn list(&self) -> Result<BTreeMap<PathBuf, Vec<WorktreeRootEntry>>>
     {
-        let results =
-            self.workspace.map_in(self.workspace.children(), |git, repo| {
-                git.worktree_list(repo)
-                    .map(|entries| (repo.path.clone(), entries))
-            })?;
+        // Start with the root repo's worktrees; a bare one has no head
+        let mut groups = self
+            .roots
+            .iter()
+            .filter_map(|root| {
+                let head = root.head.clone()?;
+                let repo = self.root_repo.path.clone();
+                let entry = WorktreeRootEntry { repo, head };
+                Some((comparable_path(&root.path), (&root.path, vec![entry])))
+            })
+            .collect::<BTreeMap<_, _>>();
 
-        let mut groups: BTreeMap<PathBuf, Vec<WorktreeRootEntry>> =
-            BTreeMap::new();
-        for (repo_name, entries) in results
+        // Add each child worktree that sits directly inside one
+        let listed = self
+            .children
+            .par_iter()
+            .map(|repo| self.git.worktree_list(&repo.absolute_path))
+            .collect::<Result<Vec<_>>>()?;
+        for (repo, worktrees) in self.children.iter().zip(listed)
         {
-            for entry in entries
+            for worktree in worktrees
             {
-                if let Some(root) =
-                    owning_root(self.workspace.root(), &repo_name, &entry.path)
+                let path = comparable_path(&worktree.path);
+                if let Some(parent) = path.parent()
+                    && let Some((_, entries)) = groups.get_mut(parent)
+                    && let Some(head) = worktree.head
                 {
-                    groups.entry(root).or_default().push(WorktreeRootEntry {
-                        repo: repo_name.clone(),
-                        head: entry.head
+                    entries.push(WorktreeRootEntry {
+                        repo: repo.path.clone(),
+                        head
                     });
                 }
             }
         }
 
-        Ok(groups)
+        // Key them by the paths git reports
+        Ok(groups
+            .into_values()
+            .map(|(path, entries)| (path.clone(), entries))
+            .collect())
+    }
+
+    /// The worktree root at `path`: a worktree of the root repo, but not its
+    /// main one, which nothing here removes or moves.
+    fn linked_root(&self, path: &Path) -> Result<&ListedWorktree>
+    {
+        // Look for it among the root repo's worktrees
+        let wanted = comparable_path(path);
+        let Some(index) = self
+            .roots
+            .iter()
+            .position(|root| comparable_path(&root.path) == wanted)
+        else
+        {
+            bail!("fatal: '{}' is not a worktree root", path.display());
+        };
+
+        // Refuse the main one, which git lists first
+        if index == 0
+        {
+            bail!("fatal: '{}' is the main VMR root", path.display());
+        }
+
+        Ok(&self.roots[index])
+    }
+
+    /// The child worktrees directly inside the VMR root at `root`, by path:
+    /// those of known child repos, including any whose directory is gone,
+    /// and of any other repo found there. Fails if `root` holds anything git
+    /// would delete or break along with it: a repo that is not a worktree,
+    /// or another worktree root.
+    fn child_worktrees(&self, root: &Path) -> Result<Vec<ChildWorktree>>
+    {
+        // List the worktrees of each repo on disk there, and of each known one
+        let on_disk = fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.join(".git").exists());
+        let known = self.children.iter().map(|repo| repo.absolute_path.clone());
+        let listed = on_disk
+            .chain(known)
+            .collect::<Vec<_>>()
+            .par_iter()
+            .map(|path| self.git.worktree_list(path))
+            .collect::<Result<Vec<_>>>()?;
+
+        // Keep each worktree directly inside the root, once
+        let wanted = comparable_path(root);
+        let mut children = BTreeMap::new();
+        for worktrees in listed
+        {
+            let main = main_path(&worktrees, root).to_path_buf();
+            for (index, worktree) in worktrees.into_iter().enumerate()
+            {
+                // Compare locations
+                let path = comparable_path(&worktree.path);
+                let Some(name) = path.file_name()
+                else
+                {
+                    continue;
+                };
+                if path.parent() != Some(wanted.as_path())
+                {
+                    continue;
+                }
+
+                // Refuse what is not a child worktree
+                let name = name.to_string_lossy().into_owned();
+                if comparable_path(&main)
+                    == comparable_path(&self.root_repo.absolute_path)
+                {
+                    bail!(
+                        "fatal: '{}' holds another worktree root, '{name}'\n\
+                         hint: move or remove that one first",
+                        root.display()
+                    );
+                }
+                if index == 0
+                {
+                    bail!(
+                        "fatal: '{name}' in '{}' is a repo of its own, not a \
+                         worktree\n\
+                         hint: move it out or delete it first",
+                        root.display()
+                    );
+                }
+
+                // Run git on it from its repo's main worktree
+                children.insert(name.clone(), ChildWorktree {
+                    repo: Repo {
+                        absolute_path: main.clone(),
+                        path: name.clone(),
+                        kind: RepoKind::Child { name, url: None }
+                    },
+                    worktree
+                });
+            }
+        }
+
+        Ok(children.into_values().collect())
+    }
+
+    /// Points each child repo at its worktree inside the VMR root moved to
+    /// `destination`, except one whose directory was already gone.
+    fn repair(
+        &self,
+        children: &[ChildWorktree],
+        destination: &Path
+    ) -> Vec<GitCommandResult>
+    {
+        children
+            .par_iter()
+            .map(|child| (&child.repo, destination.join(&child.repo.path)))
+            .filter(|(_, path)| path.exists())
+            .map(|(repo, path)| self.git.worktree_repair(repo, &path))
+            .collect()
+    }
+
+    /// The member repos of a VMR root holding `children`, which an operation
+    /// on it reports against.
+    fn scope<'c>(
+        &'c self,
+        children: &'c [ChildWorktree]
+    ) -> impl Iterator<Item = &'c str>
+    {
+        children
+            .iter()
+            .map(|child| child.repo.path.as_str())
+            .chain([self.root_repo.path.as_str()])
     }
 }
 
-struct ChildRemoval
+/// A child worktree, and the repo it is a worktree of: labelled by its path
+/// in the worktree root, and located at its main worktree, which outlives it.
+struct ChildWorktree
 {
     repo: Repo,
-    branch: Option<String>,
-    result: GitCommandResult
+    worktree: ListedWorktree
 }
 
-fn remove_child(
-    git: &Git,
-    repo: &Repo,
-    target: &Path,
-    force: u8,
-    delete: bool,
-    force_delete: bool
-) -> Result<ChildRemoval>
+/// The child repos declared by the manifest checked out at `target`, placed
+/// there. Fails if it has none, or an invalid one.
+fn checked_out_manifest(target: &Path) -> Result<Vec<Repo>>
 {
-    let child_target = target.join(&repo.path).clean();
-    let branch = if delete || force_delete
+    // Find the manifest
+    let vmr = Vmr::at(target)?.ok_or_else(|| {
+        anyhow!(
+            "fatal: added '{}', but it has no .gitvmr manifest, so no child \
+             worktrees\n\
+             hint: check out a commit that has one, or commit it first",
+            target.display()
+        )
+    })?;
+
+    // Place the child repos it declares
+    Ok(vmr
+        .manifest()?
+        .declarations()
+        .iter()
+        .map(|declaration| Repo::child(vmr.path(), declaration))
+        .collect())
+}
+
+/// The path of the main worktree, or of the repository itself if it is bare.
+/// Git lists it first, and always lists it.
+fn main_path<'p>(
+    worktrees: &'p [ListedWorktree],
+    fallback: &'p Path
+) -> &'p Path
+{
+    worktrees.first().map_or(fallback, |main| &main.path)
+}
+
+/// The name the manifest gives a child repo.
+fn name(repo: &Repo) -> Option<&str>
+{
+    match &repo.kind
     {
-        child_worktree_branch(git, repo, &child_target)?
+        RepoKind::Root => None,
+        RepoKind::Child { name, .. } => Some(name)
     }
-    else
-    {
-        None
-    };
-    let result = git.worktree_remove(repo, &child_target, force);
-
-    Ok(ChildRemoval { repo: repo.clone(), branch, result })
 }
 
-fn child_worktree_branch(
-    git: &Git,
-    repo: &Repo,
-    child_target: &Path
-) -> Result<Option<String>>
+fn succeeded(result: &GitCommandResult) -> bool
 {
-    let entries = git.worktree_list(repo)?;
-    let child_target = comparable_path(child_target);
-
-    Ok(entries
-        .into_iter()
-        .find(|entry| comparable_path(&entry.path) == child_target)
-        .and_then(|entry| match entry.head
-        {
-            Head::Branch(branch) => Some(branch),
-            // An unborn branch has no ref to delete, so it is skipped just
-            // like a detached head.
-            Head::Unborn(_) | Head::Detached(_) => None
-        }))
+    matches!(result, Ok(RepoOutcome::Success(_)))
 }
 
 enum AddMode
@@ -316,82 +577,34 @@ enum AddMode
     InferredBranch(String)
 }
 
-fn add_child(
-    git: &Git,
-    repo: &Repo,
-    target: &Path,
-    mode: &AddMode
-) -> GitCommandResult
-{
-    let (branch, commit_ish) = match mode
-    {
-        AddMode::NewBranch { branch, commit_ish } =>
-            (Some(branch.as_str()), commit_ish.as_deref()),
-        AddMode::CommitIsh(commit_ish) => (None, Some(commit_ish.as_str())),
-        AddMode::InferredBranch(branch)
-            if git.branch_exists(&repo.absolute_path, branch)? =>
-            (None, Some(branch.as_str())),
-        AddMode::InferredBranch(branch) => (Some(branch.as_str()), None)
-    };
-
-    git.worktree_add(repo, &target.join(&repo.path), branch, commit_ish)
-}
-
-/// The reverse of the layout convention: the root a child worktree belongs
-/// to. The main child sits under the VMR root itself; any other directory
-/// named after the child repo whose parent bears a marker is that parent
-/// root's child worktree.
-fn owning_root(
-    vmr_root: &Path,
-    repo_name: &str,
-    worktree_path: &Path
-) -> Option<PathBuf>
-{
-    let vmr_root = comparable_path(vmr_root);
-    let worktree_path = comparable_path(worktree_path);
-    let main_child = vmr_root.join(repo_name);
-    if worktree_path == main_child
-    {
-        return Some(vmr_root);
-    }
-
-    if worktree_path.file_name()? != repo_name
-    {
-        return None;
-    }
-
-    let root = worktree_path.parent()?.to_owned();
-    if root.join(MANIFEST).exists() { Some(root) } else { None }
-}
-
-/// Git for Windows reports canonical long paths while callers can reach the
-/// same worktree through a short (`RUNNER~1`) or verbatim path. Compare the
-/// filesystem identity spelling there; lexical cleaning is sufficient on
-/// other platforms and preserves their existing behavior.
+/// Resolves symlinks, and on Windows short (`RUNNER~1`) and verbatim
+/// spellings, so a user's path compares equal to the one git reports. A path
+/// that no longer exists is resolved as far as its parent.
 fn comparable_path(path: &Path) -> PathBuf
 {
-    #[cfg(windows)]
+    // Resolve the whole path
+    let path = path.clean();
+    if let Ok(resolved) = path.canonicalize()
     {
-        path.canonicalize().unwrap_or_else(|_| path.clean())
+        return resolved;
     }
 
-    #[cfg(not(windows))]
+    // Resolve its parent
+    match (path.parent().map(Path::canonicalize), path.file_name())
     {
-        path.clean()
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path
     }
 }
 
-use crate::git::report::{
-    FailureReport, OnEmpty, Streams, SuccessReport, command_result
-};
-use anyhow::bail;
-use std::ffi::OsString;
-
+/// One record of `git worktree list`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ChildWorktree
+pub struct ListedWorktree
 {
-    pub path: PathBuf,
-    pub head: Head
+    path: PathBuf,
+    /// `None` for a bare repo.
+    head: Option<Head>,
+    locked: bool
 }
 
 impl Git
@@ -400,27 +613,37 @@ impl Git
         &self,
         repo: &Repo,
         target: &Path,
-        branch: Option<&str>,
-        commit_ish: Option<&str>
+        mode: &AddMode
     ) -> GitCommandResult
     {
-        let mut args = vec![OsString::from("worktree"), OsString::from("add")];
+        // Check an inferred branch out where it exists, and create it
+        // elsewhere
+        let (branch, commit_ish) = match mode
+        {
+            AddMode::NewBranch { branch, commit_ish } =>
+                (Some(branch.as_str()), commit_ish.as_deref()),
+            AddMode::CommitIsh(commit_ish) => (None, Some(commit_ish.as_str())),
+            AddMode::InferredBranch(branch)
+                if self.branch_exists(&repo.absolute_path, branch)? =>
+                (None, Some(branch.as_str())),
+            AddMode::InferredBranch(branch) => (Some(branch.as_str()), None)
+        };
 
+        // Build arguments
+        let mut args = vec![OsString::from("worktree"), OsString::from("add")];
         if let Some(branch) = branch
         {
             args.push(OsString::from("-b"));
             args.push(OsString::from(branch));
         }
-
         args.push(git_path_arg(target));
-
         if let Some(commit_ish) = commit_ish
         {
             args.push(OsString::from(commit_ish));
         }
 
+        // Run git worktree add
         let output = self.output(&repo.absolute_path, args)?;
-
         command_result(
             repo,
             &output,
@@ -439,26 +662,11 @@ impl Git
         force: u8
     ) -> GitCommandResult
     {
-        let mut args =
-            vec![OsString::from("worktree"), OsString::from("remove")];
-
-        for _ in 0..force
-        {
-            args.push(OsString::from("-f"));
-        }
-
-        args.push(git_path_arg(target));
-
-        let output = self.output(&repo.absolute_path, args)?;
-
-        command_result(
+        self.worktree_command(
             repo,
-            &output,
+            forced("remove", force).chain([git_path_arg(target)]),
             SuccessReport::line(Streams::StdoutThenStderr, OnEmpty::Quiet),
-            FailureReport::line(
-                Streams::StderrThenStdout,
-                "git worktree remove failed"
-            )
+            "git worktree remove failed"
         )
     }
 
@@ -470,137 +678,172 @@ impl Git
         force: u8
     ) -> GitCommandResult
     {
-        let mut args = vec![OsString::from("worktree"), OsString::from("move")];
-
-        for _ in 0..force
-        {
-            args.push(OsString::from("-f"));
-        }
-
-        args.push(git_path_arg(source));
-        args.push(git_path_arg(destination));
-
-        let output = self.output(&repo.absolute_path, args)?;
-
-        command_result(
+        self.worktree_command(
             repo,
-            &output,
+            forced("move", force)
+                .chain([git_path_arg(source), git_path_arg(destination)]),
             SuccessReport::line(Streams::StdoutThenStderr, OnEmpty::Quiet),
-            FailureReport::line(
-                Streams::StderrThenStdout,
-                "git worktree move failed"
-            )
+            "git worktree move failed"
         )
     }
 
-    fn worktree_list(&self, repo: &Repo) -> Result<Vec<ChildWorktree>>
+    /// Tells `repo` that its worktree is now at `target`. Git describes each
+    /// repair on stderr, which is not worth reporting.
+    fn worktree_repair(&self, repo: &Repo, target: &Path) -> GitCommandResult
     {
-        let output = self.output(&repo.absolute_path, [
-            OsString::from("worktree"),
-            OsString::from("list"),
-            OsString::from("--porcelain"),
-            OsString::from("-z")
-        ])?;
+        self.worktree_command(
+            repo,
+            forced("repair", 0).chain([git_path_arg(target)]),
+            SuccessReport::quiet(),
+            "git worktree repair failed"
+        )
+    }
 
+    fn worktree_command(
+        &self,
+        repo: &Repo,
+        args: impl Iterator<Item = OsString>,
+        success: SuccessReport,
+        fallback: &'static str
+    ) -> GitCommandResult
+    {
+        let output = self.output(
+            &repo.absolute_path,
+            [OsString::from("worktree")].into_iter().chain(args)
+        )?;
+        command_result(
+            repo,
+            &output,
+            success,
+            FailureReport::line(Streams::StderrThenStdout, fallback)
+        )
+    }
+
+    /// Whether the root repo's worktree at `root` has changes that removing
+    /// it would lose, apart from the child worktrees themselves.
+    fn has_changes(
+        &self,
+        root: &Path,
+        children: &[ChildWorktree]
+    ) -> Result<bool>
+    {
+        // Leave out child worktrees, untracked where nothing ignores them
+        let excluded = children
+            .iter()
+            .map(|child| format!(":(exclude,literal){}", child.repo.path));
+
+        // Run git status
+        let status = self.stdout(
+            root,
+            ["status", "--porcelain", "--", "."]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(excluded)
+        )?;
+        Ok(!status.is_empty())
+    }
+
+    /// Lists the worktrees of the repo at `path`, its main one first.
+    fn worktree_list(&self, path: &Path) -> Result<Vec<ListedWorktree>>
+    {
+        // Run git worktree list
+        let output =
+            self.output(path, ["worktree", "list", "--porcelain", "-z"])?;
         if !output.status.success()
         {
             bail!(
-                "fatal: failed to list worktrees for '{}': {}",
-                repo.path,
+                "fatal: failed to list worktrees of '{}': {}",
+                path.display(),
                 Streams::StderrThenStdout
                     .first_line(&output, "git worktree list failed")
             );
         }
 
-        parse_worktree_list(&repo.path, &output.stdout)
+        // Parse its records
+        parse_worktree_list(&output.stdout).with_context(|| {
+            format!(
+                "fatal: malformed worktree list for '{}'",
+                git_style_path(path)
+            )
+        })
     }
 }
 
-fn parse_worktree_list(
-    repo_name: &str,
-    output: &[u8]
-) -> Result<Vec<ChildWorktree>>
+/// A worktree subcommand with `force` force flags.
+fn forced(subcommand: &str, force: u8) -> impl Iterator<Item = OsString>
 {
-    let mut entries = Vec::new();
-    let mut current = WorktreeRecord::default();
+    [OsString::from(subcommand)]
+        .into_iter()
+        .chain((0..force).map(|_| OsString::from("-f")))
+}
+
+/// Parses NUL-separated `git worktree list --porcelain -z` output, in which
+/// an empty field ends each record.
+fn parse_worktree_list(output: &[u8]) -> Result<Vec<ListedWorktree>>
+{
+    let mut worktrees = Vec::new();
+    let mut record = WorktreeRecord::default();
 
     for field in output.split(|byte| *byte == 0)
     {
+        // Finish the record at its end
         if field.is_empty()
         {
-            if !current.is_empty()
+            if record != WorktreeRecord::default()
             {
-                entries.push(current.finish(repo_name)?);
-                current = WorktreeRecord::default();
+                worktrees.push(std::mem::take(&mut record).finish()?);
             }
             continue;
         }
 
-        if let Some(value) = field.strip_prefix(b"worktree ")
+        // Read an attribute: a label, and for some a value
+        let field = String::from_utf8_lossy(field);
+        let (label, value) = field.split_once(' ').unwrap_or((&field, ""));
+        match label
         {
-            if !current.is_empty()
-            {
-                entries.push(current.finish(repo_name)?);
-                current = WorktreeRecord::default();
-            }
-            current.path = Some(PathBuf::from(
-                String::from_utf8_lossy(value).into_owned()
-            ));
-        }
-        else if let Some(value) = field.strip_prefix(b"HEAD ")
-        {
-            current.head = Some(String::from_utf8_lossy(value).into_owned());
-        }
-        else if let Some(value) = field.strip_prefix(b"branch ")
-        {
-            let branch = String::from_utf8_lossy(value);
-            current.branch = Some(
-                branch
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(&branch)
-                    .to_owned()
-            );
+            "worktree" => record.path = Some(PathBuf::from(value)),
+            "HEAD" => record.head = Some(value.to_owned()),
+            "branch" =>
+                record.branch = Some(
+                    value
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(value)
+                        .to_owned()
+                ),
+            "bare" => record.bare = true,
+            "locked" => record.locked = true,
+            _ =>
+            {}
         }
     }
 
-    if !current.is_empty()
-    {
-        entries.push(current.finish(repo_name)?);
-    }
-
-    Ok(entries)
+    Ok(worktrees)
 }
 
-#[derive(Default)]
+#[derive(Default, Eq, PartialEq)]
 struct WorktreeRecord
 {
     path: Option<PathBuf>,
     head: Option<String>,
-    branch: Option<String>
+    branch: Option<String>,
+    bare: bool,
+    locked: bool
 }
 
 impl WorktreeRecord
 {
-    fn is_empty(&self) -> bool
+    fn finish(self) -> Result<ListedWorktree>
     {
-        self.path.is_none() && self.head.is_none() && self.branch.is_none()
-    }
+        // Require a path, and a head unless the repo is bare
+        let path = self.path.context("missing worktree path")?;
+        let head = match self.head
+        {
+            Some(head) => Some(Head::from_worktree_record(self.branch, &head)),
+            None if self.bare => None,
+            None => bail!("missing HEAD")
+        };
 
-    fn finish(self, repo_name: &str) -> Result<ChildWorktree>
-    {
-        let path = self.path.with_context(|| {
-            format!("fatal: malformed worktree list for '{repo_name}': missing worktree path")
-        })?;
-        let head = self.head.with_context(|| {
-            format!(
-                "fatal: malformed worktree list for '{repo_name}': missing HEAD"
-            )
-        })?;
-
-        Ok(ChildWorktree {
-            path,
-            head: Head::from_worktree_record(self.branch, &head)
-        })
+        Ok(ListedWorktree { path, head, locked: self.locked })
     }
 }
 
@@ -608,723 +851,72 @@ impl WorktreeRecord
 mod tests
 {
     use super::*;
-    use crate::git::{Git, RepoOutcome, ScriptedFake};
-    use crate::test_support::vmr_fixture;
-    use crate::vmr::Vmr;
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-    use std::sync::Arc;
 
-    /// A worktree root at `<vmr>/feature` plus the porcelain listing both
-    /// child repos would answer for it.
-    fn worktree_fixture(state: &str) -> (tempfile::TempDir, PathBuf, String)
-    {
-        let tmp = vmr_fixture();
-        let root = tmp.path().join("feature");
-        Vmr::create_worktree_root(&root).unwrap();
-
-        let listing = format!(
-            "worktree {backend}\0HEAD aaaa\0{state}\0\0worktree {frontend}\0HEAD bbbb\0{state}\0\0",
-            backend = root.join("backend").display(),
-            frontend = root.join("frontend").display()
-        );
-
-        (tmp, root, listing)
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn comparable_path_matches_runner_and_canonical_windows_spellings()
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let canonical = tmp.path().canonicalize().unwrap();
-
-        assert_eq!(comparable_path(tmp.path()), comparable_path(&canonical));
-    }
+    // The lifecycle runs against real repositories in tests/worktree.rs:
+    // what it depends on is how git treats worktrees inside worktrees.
 
     #[test]
-    fn add_checks_out_the_inferred_branch_where_it_already_exists()
+    fn parses_every_kind_of_worktree_record()
     {
-        // Arrange: the inferred branch 'feature' exists in every child repo
-        let tmp = vmr_fixture();
-        let root = tmp.path().join("feature");
-        let fake = Arc::new(
-            ScriptedFake::new()
-                .on(["show-ref", "--exists", "refs/heads/feature"], 0, "", "")
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("add"),
-                        git_path_arg(&root.join("backend")),
-                        OsString::from("feature")
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("add"),
-                        git_path_arg(&root.join("frontend")),
-                        OsString::from("feature")
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-        );
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
         // Act
-        let added =
-            WorktreeRoots::new(&workspace).add(&root, None, None).unwrap();
-
-        // Assert: the root is materialized, both children succeed, and no
-        // repo creates the branch (no -b anywhere)
-        assert!(root.join(".gitvmr").exists());
-        assert_eq!(added.outcomes.len(), 2);
-        assert!(
-            added
-                .outcomes
-                .iter()
-                .all(|outcome| matches!(outcome, Ok(RepoOutcome::Success(_))))
-        );
-        assert!(fake.calls().iter().all(|invocation| {
-            !invocation.args.contains(&OsString::from("-b"))
-        }));
-    }
-
-    #[test]
-    fn add_creates_the_inferred_branch_where_it_is_missing()
-    {
-        // Arrange: no child repo has the inferred branch 'feature'
-        let tmp = vmr_fixture();
-        let root = tmp.path().join("feature");
-        let fake = Arc::new(
-            ScriptedFake::new()
-                .on(["show-ref", "--exists", "refs/heads/feature"], 2, "", "")
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("add"),
-                        OsString::from("-b"),
-                        OsString::from("feature"),
-                        git_path_arg(&root.join("backend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("add"),
-                        OsString::from("-b"),
-                        OsString::from("feature"),
-                        git_path_arg(&root.join("frontend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-        );
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
-        // Act
-        let added =
-            WorktreeRoots::new(&workspace).add(&root, None, None).unwrap();
-
-        // Assert
-        assert_eq!(added.outcomes.len(), 2);
-        assert!(
-            added
-                .outcomes
-                .iter()
-                .all(|outcome| matches!(outcome, Ok(RepoOutcome::Success(_))))
-        );
-    }
-
-    fn calls_for(fake: &ScriptedFake, repo_path: &Path) -> Vec<Vec<OsString>>
-    {
-        fake.calls()
-            .into_iter()
-            .filter(|invocation| invocation.path == repo_path)
-            .map(|invocation| invocation.args)
-            .collect()
-    }
-
-    #[test]
-    fn failed_child_removal_keeps_root_and_branch_and_reports_successes()
-    {
-        // Arrange: backend removal succeeds, frontend removal fails
-        let (tmp, root, listing) =
-            worktree_fixture("branch refs/heads/feature");
-        let fake = Arc::new(
-            ScriptedFake::new()
-                .on(["worktree", "list", "--porcelain", "-z"], 0, &listing, "")
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("backend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("frontend"))
-                    ],
-                    1,
-                    "",
-                    "fatal: 'frontend' contains modified or untracked files"
-                )
-                .on(["branch", "-d", "feature"], 0, "", "")
-        );
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
-        // Act
-        let removal = WorktreeRoots::new(&workspace)
-            .remove(&root, 0, true, false)
-            .unwrap();
-
-        // Assert: the root is deliberately kept (not a dissolve failure),
-        // and exactly one outcome is the frontend's failure
-        assert!(removal.dissolved.is_ok());
-        assert!(root.join(".gitvmr").exists());
-        let failures = removal
-            .outcomes
-            .iter()
-            .filter_map(|outcome| match outcome
-            {
-                Ok(RepoOutcome::Failure(message)) => Some(message),
-                _ => None
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(failures.len(), 1);
-        assert!(failures[0].message.contains("modified or untracked files"));
-
-        // Only the repo whose removal succeeded deletes its branch
-        let branch_calls = fake
-            .calls()
-            .into_iter()
-            .filter(|invocation| {
-                invocation.args.first() == Some(&OsString::from("branch"))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(branch_calls.len(), 1);
-        assert_eq!(branch_calls[0].path, tmp.path().join("backend"));
-    }
-
-    #[test]
-    fn branch_lookup_happens_before_each_child_removal()
-    {
-        // Arrange: both removals succeed
-        let (tmp, root, listing) =
-            worktree_fixture("branch refs/heads/feature");
-        let fake = Arc::new(
-            ScriptedFake::new()
-                .on(["worktree", "list", "--porcelain", "-z"], 0, &listing, "")
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("backend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("frontend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(["branch", "-d", "feature"], 0, "", "")
-        );
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
-        // Act
-        let removal = WorktreeRoots::new(&workspace)
-            .remove(&root, 0, true, false)
-            .unwrap();
-
-        // Assert: within each repo the lookup precedes the removal, because
-        // removal destroys the worktree the lookup reads
-        assert!(removal.dissolved.is_ok());
-        for repo in ["backend", "frontend"]
-        {
-            let calls = calls_for(&fake, &tmp.path().join(repo));
-            assert_eq!(calls[0][..2], [
-                OsString::from("worktree"),
-                OsString::from("list")
-            ]);
-            assert_eq!(calls[1][..2], [
-                OsString::from("worktree"),
-                OsString::from("remove")
-            ]);
-        }
-
-        // A fully-successful removal dissolves the worktree root
-        assert!(!root.exists());
-    }
-
-    #[test]
-    fn detached_child_worktrees_skip_branch_deletion()
-    {
-        // Arrange: both children are detached
-        let (tmp, root, listing) = worktree_fixture("detached");
-        let fake = Arc::new(
-            ScriptedFake::new()
-                .on(["worktree", "list", "--porcelain", "-z"], 0, &listing, "")
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("backend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("frontend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-        );
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
-        // Act
-        let removal = WorktreeRoots::new(&workspace)
-            .remove(&root, 0, true, false)
-            .unwrap();
-
-        // Assert: no branch deletion is attempted and the root dissolves
-        assert!(removal.dissolved.is_ok());
-        assert!(fake.calls().iter().all(|invocation| {
-            invocation.args.first() != Some(&OsString::from("branch"))
-        }));
-        assert!(!root.exists());
-    }
-
-    #[test]
-    fn force_delete_passes_the_force_flag_to_branch_deletion()
-    {
-        // Arrange
-        let (tmp, root, listing) =
-            worktree_fixture("branch refs/heads/feature");
-        let fake = Arc::new(
-            ScriptedFake::new()
-                .on(["worktree", "list", "--porcelain", "-z"], 0, &listing, "")
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("backend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("frontend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(["branch", "-D", "feature"], 0, "", "")
-        );
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
-        // Act
-        let removal = WorktreeRoots::new(&workspace)
-            .remove(&root, 0, false, true)
-            .unwrap();
-
-        // Assert: the scripted -D rule answered, once per repo
-        assert!(removal.dissolved.is_ok());
-        let deletions = fake
-            .calls()
-            .into_iter()
-            .filter(|invocation| {
-                invocation.args.first() == Some(&OsString::from("branch"))
-            })
-            .count();
-        assert_eq!(deletions, 2);
-    }
-
-    #[test]
-    fn dissolve_failure_reports_alongside_successful_child_removals()
-    {
-        // Arrange: both removals succeed, but the marker is an undeletable
-        // non-empty directory, so dissolving the root fails
-        let (tmp, root, _) = worktree_fixture("");
-        std::fs::remove_file(root.join(".gitvmr")).unwrap();
-        std::fs::create_dir(root.join(".gitvmr")).unwrap();
-        std::fs::write(root.join(".gitvmr").join("config"), "").unwrap();
-        let fake = Arc::new(
-            ScriptedFake::new()
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("backend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        git_path_arg(&root.join("frontend"))
-                    ],
-                    0,
-                    "",
-                    ""
-                )
-        );
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
-        // Act
-        let removal = WorktreeRoots::new(&workspace)
-            .remove(&root, 0, false, false)
-            .unwrap();
-
-        // Assert: the child successes are kept beside the dissolve failure
-        assert!(removal.dissolved.is_err());
-        assert_eq!(removal.outcomes.len(), 2);
-        assert!(
-            removal
-                .outcomes
-                .iter()
-                .all(|outcome| matches!(outcome, Ok(RepoOutcome::Success(_))))
-        );
-    }
-
-    use crate::git::RepoMessage;
-    use crate::render::Failed;
-    use anyhow::anyhow;
-
-    fn success(repo: &str, message: &str) -> GitCommandResult
-    {
-        Ok(RepoOutcome::Success(Some(RepoMessage {
-            repo: repo.to_owned(),
-            message: message.to_owned()
-        })))
-    }
-
-    fn scope() -> Vec<String>
-    {
-        vec!["backend".to_owned(), "frontend".to_owned()]
-    }
-
-    #[test]
-    fn into_rendered_reports_child_successes_when_the_root_dissolves()
-    {
-        // Arrange: every child succeeded and the root dissolved
-        let root_outcomes = RootOutcomes {
-            outcomes: vec![
-                success("backend", "removed"),
-                success("frontend", "removed"),
-            ],
-            dissolved: Ok(()),
-            scope: scope()
-        };
-
-        // Act
-        let rendered = root_outcomes.into_rendered().unwrap();
-
-        // Assert: the message covers every repo in scope, so no suffix
-        assert_eq!(rendered.stdout, "removed\n");
-    }
-
-    #[test]
-    fn into_rendered_keeps_child_successes_beside_a_failed_root_fate()
-    {
-        // Arrange: every child succeeded but dissolving the root failed
-        let root_outcomes = RootOutcomes {
-            outcomes: vec![
-                success("backend", "removed"),
-                success("frontend", "removed"),
-            ],
-            dissolved: Err(anyhow!("marker directory is not empty")),
-            scope: scope()
-        };
-
-        // Act
-        let err = root_outcomes.into_rendered().unwrap_err();
-
-        // Assert: the failed fate is the command's error, and the child
-        // successes ride beside it
-        let failed = err.downcast::<Failed>().unwrap();
-        assert_eq!(failed.rendered.stdout, "removed\n");
-        assert_eq!(failed.message, "marker directory is not empty");
-    }
-
-    #[test]
-    fn into_rendered_reports_child_failures_when_the_root_is_kept()
-    {
-        // Arrange: one child failed, so the root was deliberately kept
-        let root_outcomes = RootOutcomes {
-            outcomes: vec![
-                success("backend", "removed"),
-                Ok(RepoOutcome::Failure(RepoMessage {
-                    repo: "frontend".to_owned(),
-                    message: "locked working tree".to_owned()
-                })),
-            ],
-            dissolved: Ok(()),
-            scope: scope()
-        };
-
-        // Act
-        let err = root_outcomes.into_rendered().unwrap_err();
-
-        // Assert: the child failure is the error; the kept root adds none
-        let failed = err.downcast::<Failed>().unwrap();
-        assert_eq!(
-            failed.rendered.stdout,
-            "removed \x1b[90m(backend)\x1b[0m\n"
-        );
-        assert_eq!(
-            failed.message,
-            "locked working tree \x1b[90m(frontend)\x1b[0m"
-        );
-    }
-
-    #[test]
-    fn partial_move_failure_keeps_both_roots_and_reports_successes()
-    {
-        // Arrange: backend moves, frontend refuses
-        let (tmp, source, _) = worktree_fixture("");
-        let destination = tmp.path().join("renamed");
-        let fake = Arc::new(
-            ScriptedFake::new()
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("move"),
-                        git_path_arg(&source.join("backend")),
-                        git_path_arg(&destination.join("backend"))
-                    ],
-                    0,
-                    "Moved worktree",
-                    ""
-                )
-                .on(
-                    [
-                        OsString::from("worktree"),
-                        OsString::from("move"),
-                        git_path_arg(&source.join("frontend")),
-                        git_path_arg(&destination.join("frontend"))
-                    ],
-                    1,
-                    "",
-                    "fatal: cannot move a locked working tree"
-                )
-        );
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
-        // Act
-        let moved = WorktreeRoots::new(&workspace)
-            .move_root(&source, &destination, 0)
-            .unwrap();
-
-        // Assert: the source root is deliberately kept and the destination
-        // root stays materialized for the children that did move
-        assert!(moved.dissolved.is_ok());
-        assert!(source.join(".gitvmr").exists());
-        assert!(destination.join(".gitvmr").exists());
-        let failures = moved
-            .outcomes
-            .iter()
-            .filter_map(|outcome| match outcome
-            {
-                Ok(RepoOutcome::Failure(message)) => Some(message),
-                _ => None
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].repo, "frontend");
-        assert!(failures[0].message.contains("locked working tree"));
-        let successes = moved
-            .outcomes
-            .iter()
-            .filter_map(|outcome| match outcome
-            {
-                Ok(RepoOutcome::Success(Some(message))) => Some(message),
-                _ => None
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(successes.len(), 1);
-        assert_eq!(successes[0].repo, "backend");
-        assert_eq!(successes[0].message, "Moved worktree");
-    }
-
-    #[test]
-    fn list_groups_child_worktrees_by_owning_root()
-    {
-        // Arrange
-        let (tmp, root, listing) =
-            worktree_fixture("branch refs/heads/feature");
-        let fake = Arc::new(ScriptedFake::new().on(
-            ["worktree", "list", "--porcelain", "-z"],
-            0,
-            &listing,
-            ""
-        ));
-        let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::open(&git, tmp.path()).unwrap();
-
-        // Act
-        let groups = WorktreeRoots::new(&workspace).list().unwrap();
-
-        // Assert: both children group under the one root, in repo order
-        assert_eq!(groups.keys().collect::<Vec<_>>(), vec![&root]);
-        let entries = &groups[&root];
-        assert_eq!(
-            entries.iter().map(|entry| entry.repo.as_str()).collect::<Vec<_>>(),
-            vec!["backend", "frontend"]
-        );
-        assert_eq!(entries[0].head, Head::Branch("feature".to_owned()));
-    }
-
-    use crate::test_support::repo;
-
-    #[test]
-    fn worktree_remove_with_no_output_is_a_quiet_success()
-    {
-        // Arrange
-        let git = Git::with(ScriptedFake::new().on(
-            ["worktree", "remove", "/wt/backend"],
-            0,
-            "",
-            ""
-        ));
-
-        // Act
-        let outcome = git
-            .worktree_remove(
-                &repo("backend", "/vmr/backend"),
-                Path::new("/wt/backend"),
-                0
-            )
-            .unwrap();
-
-        // Assert
-        assert!(matches!(outcome, RepoOutcome::Success(None)));
-    }
-
-    #[test]
-    fn worktree_remove_reports_gits_own_output_when_present()
-    {
-        // Arrange
-        let git = Git::with(ScriptedFake::new().on(
-            ["worktree", "remove", "/wt/backend"],
-            0,
-            "Removing worktree\n",
-            ""
-        ));
-
-        // Act
-        let outcome = git
-            .worktree_remove(
-                &repo("backend", "/vmr/backend"),
-                Path::new("/wt/backend"),
-                0
-            )
-            .unwrap();
-
-        // Assert
-        let RepoOutcome::Success(Some(message)) = outcome
-        else
-        {
-            panic!("expected success with message");
-        };
-        assert_eq!(message.message, "Removing worktree");
-    }
-
-    #[test]
-    fn worktree_move_with_no_output_is_a_quiet_success()
-    {
-        // Arrange
-        let git = Git::with(ScriptedFake::new().on(
-            ["worktree", "move", "/wt/backend", "/wt2/backend"],
-            0,
-            "",
-            ""
-        ));
-
-        // Act
-        let outcome = git
-            .worktree_move(
-                &repo("backend", "/vmr/backend"),
-                Path::new("/wt/backend"),
-                Path::new("/wt2/backend"),
-                0
-            )
-            .unwrap();
-
-        // Assert
-        assert!(matches!(outcome, RepoOutcome::Success(None)));
-    }
-
-    #[test]
-    fn parses_branch_detached_and_unknown_fields()
-    {
-        let entries = parse_worktree_list(
-            "backend",
-            b"worktree /repo/backend\0HEAD 1234567890abcdef\0branch refs/heads/main\0unknown value\0\0worktree /wt/backend\0HEAD abcdef1234567890\0detached\0locked reason\0prunable stale\0\0"
+        let worktrees = parse_worktree_list(
+            b"worktree /bare\0bare\0\0\
+              worktree /wt\0HEAD 0123456789\0branch refs/heads/a/b\0\0\
+              worktree /with space\0HEAD 0123456789\0detached\0\
+              locked on a stick\0prunable gone\0\0"
         )
         .unwrap();
 
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].path, PathBuf::from("/repo/backend"));
-        assert_eq!(entries[0].head, Head::Branch("main".to_owned()));
-        assert_eq!(entries[1].head, Head::Detached("abcdef12".to_owned()));
+        // Assert
+        assert_eq!(worktrees, [
+            ListedWorktree {
+                path: PathBuf::from("/bare"),
+                head: None,
+                locked: false
+            },
+            ListedWorktree {
+                path: PathBuf::from("/wt"),
+                head: Some(Head::Branch("a/b".to_owned())),
+                locked: false
+            },
+            ListedWorktree {
+                path: PathBuf::from("/with space"),
+                head: Some(Head::Detached("01234567".to_owned())),
+                locked: true
+            }
+        ]);
     }
 
     #[test]
-    fn reports_malformed_records_with_repository_context()
+    fn rejects_a_malformed_worktree_record()
     {
-        let error =
-            parse_worktree_list("frontend", b"worktree /repo/frontend\0\0")
-                .err()
-                .unwrap();
+        for (output, message) in [
+            (b"worktree /wt\0\0".as_slice(), "missing HEAD"),
+            (b"HEAD 0123\0\0", "missing worktree path")
+        ]
+        {
+            // Act
+            let err = parse_worktree_list(output).unwrap_err();
 
-        assert!(
-            error
-                .to_string()
-                .contains("malformed worktree list for 'frontend'")
-        );
+            // Assert
+            assert_eq!(err.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn compares_paths_whose_last_component_is_gone()
+    {
+        // Arrange
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical = tmp.path().canonicalize().unwrap();
+
+        // Act + Assert
+        for name in ["", "gone"]
+        {
+            assert_eq!(
+                comparable_path(&tmp.path().join("x/..").join(name)),
+                canonical.join(name).clean()
+            );
+        }
     }
 }

@@ -35,7 +35,7 @@ A VMR is a plain directory outside Git whose child repos are discovered by scann
 
 ## Design
 
-Delivered as a stack of PRs, each ending in a verified state, each updating the README and `docs/parity/` pages it affects, and titled with `!` where it breaks behavior so release-plz records it. Worktree commands are broken between steps 1 and 5; nothing is released mid-stack, so no compatibility code for the legacy marker is written.
+Delivered in steps, each ending in a verified state, each updating the README and `docs/parity/` pages it affects, and titled with `!` where it breaks behavior so release-plz records it. Worktree commands are broken between steps 1 and 5; nothing is released before step 5, so no compatibility code for the legacy marker is written.
 
 ### Step 1 — Manifest, discovery, init
 
@@ -122,10 +122,11 @@ A declaration's URL becomes optional, reversing steps 1 and 3 where they require
 
 ### Step 5 — Worktrees
 
-- **Add.** `git worktree add` in the root repo first (branch from `-b`, a commit-ish, or the target basename, as today); if it fails, nothing else is attempted. Then read the new worktree's manifest and, for each child it declares, match the main VMR's child by name and run `git worktree add <target>/<path>` there. Matching by name finds a child even if its path differs on that branch. Children declared there but not cloned here are skipped with a reason.
-- **Remove.** Child worktrees first; the root's `git worktree remove` runs only if every child succeeded, otherwise the root is deliberately kept. This gate is essential — verified: `git worktree remove` on the root succeeds while a child worktree is still inside it, deletes it as ignored content, and leaves the child repo with a prunable worktree record. `--delete` covers the root repo's branch too.
-- **Move.** One `git worktree move` of the root worktree — carrying the child worktree directories with it — then `git worktree repair <new>/<path>` in each child repo. Retrying after a partial failure converges, since the repairs are idempotent. Verified against git 2.55: `git worktree move` carries nested child worktrees along, and `repair` fixes each one (reporting `gitdir incorrect` on stderr as it does) — treat that output as success.
+- **Add.** `git worktree add` in the root repo first (branch from `-b`, a commit-ish, or the target basename, as today); if it fails, nothing else is attempted. Then read the new worktree's manifest and, for each child it declares, match the main VMR's child by name and run `git worktree add <target>/<path>` there. Matching by name finds a child even if its path differs on that branch. Children declared there but not cloned here are skipped with a reason. If the commit has no manifest, the root repo's worktree stays and the command fails with a hint.
+- **Remove.** Child worktrees first; the root's `git worktree remove` runs only if every child succeeded, otherwise the root is deliberately kept. This gate is essential — verified: `git worktree remove` on the root succeeds while a child worktree is still inside it, deletes it as ignored content, and leaves the child repo with a prunable worktree record. `--delete` covers the root repo's branch too. Because git deletes what is left in the directory, four things are refused before any removal: a root repo worktree with changes (without `--force`), a locked one (without `-f -f`), and, whatever the flags, a root holding a full repo rather than a worktree, or another worktree root.
+- **Move.** One `git worktree move` of the root worktree — carrying the child worktree directories with it — then `git worktree repair <new>/<path>` in each child repo. Running the same move again after an interruption finishes the repairs, which are idempotent. A move into an existing directory lands at `<directory>/<basename>`, as in git. Git ignores locks on child worktrees when it moves the root, so git-vmr refuses the whole move if one is locked (without `-f -f`); a root holding a full repo or another worktree root is refused too. Verified against git 2.55: `git worktree move` carries nested child worktrees along, and `repair` fixes each one (reporting `gitdir incorrect` on stderr as it does) — treat that output as success.
 - **List.** Roots come from the root repo's `git worktree list`; child worktrees group under them by `<root>/<path>`, replacing the `owning_root` heuristic.
+- **Worktree roots inside the VMR** are allowed. `add` never declares or embeds one.
 
 ## Impact
 
