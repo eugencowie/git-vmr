@@ -444,6 +444,31 @@ fn clone_in_a_worktree_root_adds_a_worktree_of_a_clone_in_the_main_root()
 }
 
 #[test]
+fn clone_in_a_worktree_root_takes_the_default_branch_from_the_main_root()
+{
+    // Arrange: the worktree root is on the default branch, the main one is not
+    let fixture = vmr_with_a_child_repo_only_its_worktree_root_declares();
+    let wt = fixture.sibling("wt");
+    git(fixture.path(), ["switch", "--quiet", "--create", "other"]);
+    git(&wt, ["branch", "--quiet", "--force", "master", "wt"]);
+    git(&wt, ["switch", "--quiet", "master"]);
+    git(&fixture.repo("backend"), ["switch", "--quiet", "--create", "other"]);
+
+    // Act
+    git_vmr()
+        .current_dir(&wt)
+        .arg("clone")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Detached '"));
+
+    // Assert
+    let branch = |repo: &Path| git_output(repo, ["branch", "--show-current"]);
+    assert_eq!(branch(&wt.join("api")), "master");
+    assert_eq!(branch(&fixture.repo("api")), "");
+}
+
+#[test]
 fn clone_in_a_worktree_root_uses_a_repo_the_main_root_has()
 {
     // Arrange: the main root holds `api`, and its remote has branch `wt`

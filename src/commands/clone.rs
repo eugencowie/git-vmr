@@ -210,7 +210,9 @@ impl MainRoot
                 {
                     return outcomes;
                 }
-                Repo::child(main, &declaration)
+                let repo = Repo::child(main, &declaration);
+                outcomes.extend(self.release_branch(git, &repo));
+                repo
             }
             Place::Taken { by } =>
             {
@@ -228,6 +230,39 @@ impl MainRoot
         let repo = Repo { path: path.to_owned(), ..repo };
         outcomes.push(git.worktree_add_on(&repo, &root.join(path), &self.head));
         outcomes
+    }
+
+    /// Detaches `repo`, just cloned into the main root, if it has the branch
+    /// checked out that its worktree is about to: git allows that only once.
+    /// Returns the outcome if it did.
+    fn release_branch(&self, git: &Git, repo: &Repo)
+    -> Option<GitCommandResult>
+    {
+        // Leave it on any other branch
+        let Head::Branch(branch) = &self.head
+        else
+        {
+            return None;
+        };
+        if git.head(&repo.absolute_path).ok()? != self.head
+        {
+            return None;
+        }
+
+        // Detach it
+        let detached = format!(
+            "Detached '{}' to check out '{branch}' here",
+            repo.absolute_path.display()
+        );
+        let args = ["switch", "--quiet", "--detach"];
+        Some(git.output(&repo.absolute_path, args).and_then(|output| {
+            command_result(
+                repo,
+                &output,
+                SuccessReport::fixed(detached),
+                FailureReport::line(Streams::StderrOnly, "git switch failed")
+            )
+        }))
     }
 }
 
