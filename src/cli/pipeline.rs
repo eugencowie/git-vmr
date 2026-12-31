@@ -293,10 +293,10 @@ mod tests
     #[test]
     fn workspace_load_warnings_reach_stderr()
     {
-        // Arrange: a declared, ignored child repo that is not cloned, so
-        // opening warns without spawning git
+        // Arrange: a manifest key that only a later version knows
         let tmp = tempfile::tempdir().unwrap();
-        root_only_vmr(tmp.path(), &["api"]);
+        root_only_vmr(tmp.path(), &[]);
+        fs::write(tmp.path().join(".gitvmr"), "version = 2\n").unwrap();
         let mut stderr = Vec::new();
 
         // Act
@@ -312,8 +312,7 @@ mod tests
         assert!(result.is_ok());
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
-            "warning: 'api' declared in .gitvmr but not cloned; run 'git vmr \
-             clone' to clone them\n"
+            "warning: ignoring unknown key 'version' in .gitvmr\n"
         );
     }
 }

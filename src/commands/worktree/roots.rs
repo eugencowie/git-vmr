@@ -74,7 +74,7 @@ impl<'a> WorktreeRoots<'a>
         let mut children = Vec::new();
         if comparable_path(main) != comparable_path(workspace.root())
             && let Ok(Some(vmr)) = Vmr::at(main)
-            && let Ok(manifest) = vmr.manifest()
+            && let Ok(manifest) = vmr.manifest(git)
         {
             children.extend_from_slice(
                 Membership::read(vmr.path(), &manifest)?.children()
@@ -140,12 +140,12 @@ impl<'a> WorktreeRoots<'a>
         }
 
         // Read its manifest, which may differ from the main root's
-        let declarations = match checked_out_manifest(target)
+        let declarations = match checked_out_manifest(self.git, target)
         {
             Ok(manifest) => manifest,
             Err(error) =>
                 return render::after(
-                    outcomes(vec![added], [self.root_repo.path.as_str()])?,
+                    outcomes(vec![added], [self.root_repo.path.as_str()]),
                     Err(error)
                 ),
         };
@@ -520,7 +520,7 @@ struct ChildWorktree
 
 /// The child repos declared by the manifest checked out at `target`, placed
 /// there. Fails if it has none, or an invalid one.
-fn checked_out_manifest(target: &Path) -> Result<Vec<Repo>>
+fn checked_out_manifest(git: &Git, target: &Path) -> Result<Vec<Repo>>
 {
     // Find the manifest
     let vmr = Vmr::at(target)?.ok_or_else(|| {
@@ -534,7 +534,7 @@ fn checked_out_manifest(target: &Path) -> Result<Vec<Repo>>
 
     // Place the child repos it declares
     Ok(vmr
-        .manifest()?
+        .manifest(git)?
         .declarations()
         .iter()
         .map(|declaration| Repo::child(vmr.path(), declaration))

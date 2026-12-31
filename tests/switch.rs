@@ -173,6 +173,7 @@ fn switch_skips_non_git_children_and_empty_vmr_switches_root()
 
     declare(tmp.path(), &["backend"]);
     git(tmp.path(), ["commit", "--quiet", "--all", "-m", "Declare backend"]);
+    git(tmp.path(), ["branch", "--force", "feature/auth"]);
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "feature/auth"])
@@ -513,4 +514,103 @@ fn switch_create_reports_multiple_failures_in_repository_name_order()
 
     assert_eq!(current_branch(&alpha), "master");
     assert_eq!(current_branch(&zeta), "master");
+}
+
+#[test]
+fn switch_runs_in_the_child_repos_the_target_branch_declares()
+{
+    // Arrange: only `feature` declares `api`, and only `master` `old`
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["backend", "old"]);
+    for name in ["api", "backend", "old"]
+    {
+        let repo = tmp.path().join(name);
+        setup_repo_with_initial_commit(&repo);
+        create_branch(&repo, "feature");
+    }
+    git(tmp.path(), ["switch", "--quiet", "--create", "feature"]);
+    declare(tmp.path(), &["api", "backend", "missing"]);
+    git(tmp.path(), ["commit", "--quiet", "--all", "-m", "Change repos"]);
+    git(tmp.path(), ["switch", "--quiet", "master"]);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["switch", "feature"])
+        .assert()
+        .success()
+        .stdout("Switched to branch 'feature'\n")
+        .stderr(
+            "warning: 'missing' declared in .gitvmr but not cloned; run 'git \
+             vmr clone' to clone them\n"
+        );
+
+    // Assert
+    assert_eq!(current_branch(tmp.path()), "feature");
+    assert_eq!(current_branch(&tmp.path().join("api")), "feature");
+    assert_eq!(current_branch(&tmp.path().join("backend")), "feature");
+    assert_eq!(current_branch(&tmp.path().join("old")), "master");
+}
+
+#[test]
+fn switch_to_a_branch_without_a_manifest_stops_after_the_root_repo()
+{
+    // Arrange
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["backend"]);
+    let backend = tmp.path().join("backend");
+    setup_repo_with_initial_commit(&backend);
+    create_branch(&backend, "bare");
+    git(tmp.path(), ["switch", "--quiet", "--create", "bare"]);
+    git(tmp.path(), ["rm", "--quiet", ".gitvmr"]);
+    git(tmp.path(), ["commit", "--quiet", "-m", "No manifest"]);
+    git(tmp.path(), ["switch", "--quiet", "master"]);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["switch", "bare"])
+        .assert()
+        .failure()
+        .stdout("Switched to branch 'bare'\n")
+        .stderr(
+            "fatal: the root repo now has no .gitvmr manifest\n\
+             no child repo was changed\n\
+             hint: use 'git switch -' in the root repo to go back\n"
+        );
+
+    // Assert
+    assert_eq!(current_branch(tmp.path()), "bare");
+    assert_eq!(current_branch(&backend), "master");
+}
+
+#[test]
+fn switch_never_overwrites_files_in_a_child_repo_with_the_root_repos()
+{
+    // Arrange: on `old`, the root repo tracks files where `backend` is now
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &[]);
+    git(tmp.path(), ["switch", "--quiet", "--create", "old"]);
+    write_commit(tmp.path(), "backend/README.md", "old\n", "Track backend");
+    git(tmp.path(), ["switch", "--quiet", "master"]);
+    declare(tmp.path(), &["backend"]);
+    git(tmp.path(), ["commit", "--quiet", "--all", "-m", "Declare backend"]);
+    let backend = tmp.path().join("backend");
+    setup_repo_with_initial_commit(&backend);
+    fs::write(backend.join("README.md"), "uncommitted\n")
+        .expect("failed to write file");
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["switch", "old"])
+        .assert()
+        .failure();
+
+    // Assert
+    assert_eq!(current_branch(tmp.path()), "master");
+    assert_eq!(
+        fs::read_to_string(backend.join("README.md")).unwrap(),
+        "uncommitted\n"
+    );
 }

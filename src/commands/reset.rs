@@ -12,7 +12,9 @@ pub fn run(
     let mode = args.mode();
 
     // Reset each member repo
-    workspace.run(|git, repo| git.reset(repo, mode, args.commit.as_deref()))
+    workspace.run_root_first("git reset --keep ORIG_HEAD", |git, repo| {
+        git.reset(repo, mode, args.commit.as_deref())
+    })
 }
 
 use crate::git::report::{

@@ -10,14 +10,14 @@ pub fn run(
 ) -> Result<Rendered>
 {
     // Switch in each member repo, creating the branch when asked
-    workspace.run(|git, repo| git.switch(repo, args))
+    workspace.run_root_first("git switch -", |git, repo| git.switch(repo, args))
 }
 
 use crate::git::report::{
     FailureReport, OnEmpty, Streams, SuccessReport, command_result
 };
 use crate::git::{Git, GitCommandResult};
-use crate::vmr::Repo;
+use crate::vmr::{Repo, RepoKind};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -61,6 +61,13 @@ impl Git
     fn switch(&self, repo: &Repo, args: &SwitchArgs) -> GitCommandResult
     {
         let mut invocation = vec!["switch"];
+
+        // Child repos are ignored files to the root repo, which git would
+        // overwrite without asking where the branch tracks files under them
+        if repo.kind == RepoKind::Root
+        {
+            invocation.push("--no-overwrite-ignore");
+        }
 
         if args.create
         {

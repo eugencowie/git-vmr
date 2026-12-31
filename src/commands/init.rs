@@ -2,7 +2,7 @@ use crate::cli::CliContext;
 use crate::git::{Git, stderr};
 use crate::render::Rendered;
 use crate::vmr::{
-    self, Candidate, Gitignore, Layout, MANIFEST, Manifest, ManifestEditor,
+    self, Candidate, IgnoreFiles, Layout, MANIFEST, Manifest, ManifestEditor,
     Membership, RepoPath, TRACKED
 };
 use anyhow::{Context, Result, bail};
@@ -99,10 +99,14 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
     let membership = Membership::read(&target_dir, &Manifest::default())?;
     let mut editor = ManifestEditor::new();
     let mut declared = Vec::new();
+    let unignored = IgnoreFiles::read(&target_dir)
+        .unignored(git, membership.undeclared().iter().map(String::as_str))?;
     for name in membership.undeclared()
     {
         let reason = match Candidate::assess(git, &membership, name)?
         {
+            Candidate::Declarable(_) if !unignored.contains(&name.as_str()) =>
+                "the root repo ignores it".to_owned(),
             Candidate::Declarable(declaration) =>
             {
                 editor.declare(&declaration);
@@ -127,9 +131,12 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
     let mut files = MANIFEST.to_owned();
     if !declared.is_empty()
     {
-        Gitignore::read(&target_dir)
-            .ignore(declared.iter().map(RepoPath::as_str))?;
-        files.push_str(" .gitignore");
+        let paths = declared.iter().map(RepoPath::as_str).collect::<Vec<_>>();
+        IgnoreFiles::read(&target_dir).ignore(&paths)?;
+        for name in IgnoreFiles::NAMES
+        {
+            let _ = write!(files, " {name}");
+        }
     }
 
     // Suggest next steps: until its first commit the root repo is unborn

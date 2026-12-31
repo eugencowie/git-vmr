@@ -3,7 +3,9 @@
 
 use super::Workspace;
 use crate::git::{Git, stderr};
-use crate::vmr::{Candidate, Declaration, Gitignore, MANIFEST, ManifestEditor};
+use crate::vmr::{
+    Candidate, Declaration, IgnoreFiles, MANIFEST, ManifestEditor
+};
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::Path;
@@ -17,7 +19,7 @@ impl<'a> Workspace<'a>
     }
 
     /// Declares repos that are on disk: writes their manifest entries and
-    /// ignore lines, stages both files in the root repo, and moves to the
+    /// ignore lines, stages those files in the root repo, and moves to the
     /// resulting membership.
     pub fn declare(
         mut self,
@@ -30,6 +32,9 @@ impl<'a> Workspace<'a>
             return Ok(self);
         }
 
+        // Refuse to resolve a conflict by staging
+        self.require_no_conflict()?;
+
         // Write manifest entries and ignore lines, and stage them
         self.edit_manifest(|editor| {
             for declaration in declarations
@@ -37,10 +42,12 @@ impl<'a> Workspace<'a>
                 editor.declare(declaration);
             }
         })?;
-        Gitignore::read(self.root()).ignore(
-            declarations.iter().map(|declaration| declaration.path.as_str())
-        )?;
-        self.git.stage_membership(self.root())?;
+        let paths = declarations
+            .iter()
+            .map(|declaration| declaration.path.as_str())
+            .collect::<Vec<_>>();
+        IgnoreFiles::read(self.root()).ignore(&paths)?;
+        self.git.stage_membership(self.root(), &IgnoreFiles::NAMES)?;
 
         // Move to the resulting membership
         self.membership = self.membership.declare(declarations);
@@ -49,7 +56,7 @@ impl<'a> Workspace<'a>
 
     /// Undeclares the child repos at `paths`, cloned or not, leaving their
     /// directories alone: removes their manifest entries and ignore lines,
-    /// stages both files in the root repo, and moves to the resulting
+    /// stages those files in the root repo, and moves to the resulting
     /// membership.
     pub fn undeclare(mut self, paths: &[String]) -> Result<Workspace<'a>>
     {
@@ -59,6 +66,9 @@ impl<'a> Workspace<'a>
             return Ok(self);
         }
 
+        // Refuse to resolve a conflict by staging
+        self.require_no_conflict()?;
+
         // Remove manifest entries and ignore lines, and stage the removal
         self.edit_manifest(|editor| {
             for path in paths
@@ -66,13 +76,31 @@ impl<'a> Workspace<'a>
                 editor.undeclare(path);
             }
         })?;
-        Gitignore::read(self.root())
-            .unignore(paths.iter().map(String::as_str))?;
-        self.git.stage_membership(self.root())?;
+        let ignored = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        let changed = IgnoreFiles::read(self.root()).unignore(&ignored)?;
+        self.git.stage_membership(self.root(), &changed)?;
 
         // Move to the resulting membership
         self.membership = self.membership.undeclare(paths);
         Ok(self)
+    }
+
+    /// Fails while the manifest or an ignore file has a merge conflict:
+    /// staging it would mark the conflict as resolved.
+    fn require_no_conflict(&self) -> Result<()>
+    {
+        for file in [MANIFEST].iter().chain(&IgnoreFiles::NAMES)
+        {
+            if self.git.has_conflict(self.root(), file)?
+            {
+                bail!(
+                    "error: cannot change unmerged '{file}'\n\
+                     hint: resolve its merge conflicts and 'git vmr add' it \
+                     first"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Rewrites the manifest with `edit` applied.
@@ -100,23 +128,17 @@ impl<'a> Workspace<'a>
 
 impl Git
 {
-    /// Stages the files that record a VMR's membership in the root repo,
+    /// Stages the manifest and the ignore files `changed` in the root repo,
     /// even if it ignores them.
-    fn stage_membership(&self, root: &Path) -> Result<()>
+    fn stage_membership(&self, root: &Path, changed: &[&str]) -> Result<()>
     {
-        // Leave out a `.gitignore` that does not exist
-        let mut args = vec!["add", "--force", "--", MANIFEST];
-        if root.join(".gitignore").exists()
-        {
-            args.push(".gitignore");
-        }
-
         // Run git add
-        let output = self.output(root, args)?;
+        let args = ["add", "--force", "--", MANIFEST];
+        let output = self.output(root, args.iter().chain(changed))?;
         if !output.status.success()
         {
             bail!(
-                "fatal: failed to stage .gitvmr and .gitignore: {}",
+                "fatal: failed to stage .gitvmr and the ignore files: {}",
                 stderr(&output)
             );
         }

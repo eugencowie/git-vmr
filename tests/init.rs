@@ -66,7 +66,11 @@ fn init_declares_existing_repos_from_their_origin()
     // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     child_repo(tmp.path(), "frontend", Some("git@host:org/frontend.git"));
-    child_repo(tmp.path(), "backend", Some("https://host/org/backend.git"));
+    child_repo(
+        tmp.path(),
+        "backend",
+        Some("https://me:token@host/org/backend.git")
+    );
     fs::create_dir(tmp.path().join("docs")).expect("failed to create dir");
     fs::create_dir_all(tmp.path().join("nested/deeper/.git"))
         .expect("failed to create nested repo");
@@ -82,7 +86,7 @@ fn init_declares_existing_repos_from_their_origin()
              Declared 'backend'\n\
              Declared 'frontend'\n{}",
             shown_dir(tmp.path()).display(),
-            next_steps(".gitvmr .gitignore")
+            next_steps(".gitvmr .gitignore .ignore")
         ))
         .stderr(predicate::str::is_empty());
 
@@ -98,6 +102,7 @@ fn init_declares_existing_repos_from_their_origin()
          url = \"git@host:org/frontend.git\"\n"
     );
     assert_eq!(read(&tmp.path().join(".gitignore")), "/backend/\n/frontend/\n");
+    assert_eq!(read(&tmp.path().join(".ignore")), "!/backend/\n!/frontend/\n");
     git_vmr()
         .current_dir(tmp.path())
         .arg("status")
@@ -460,4 +465,29 @@ fn version_flag_prints_package_version()
             env!("CARGO_PKG_VERSION")
         )))
         .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn init_skips_repos_the_root_repo_ignores()
+{
+    // Arrange
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    child_repo(tmp.path(), "backend", None);
+    child_repo(tmp.path(), "local", None);
+    fs::write(tmp.path().join(".gitignore"), "local/\n")
+        .expect("failed to write .gitignore");
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .arg("init")
+        .assert()
+        .success()
+        .stderr("warning: skipped 'local': the root repo ignores it\n");
+
+    // Assert
+    assert_eq!(
+        read(&tmp.path().join(".gitvmr")),
+        "[repo.backend]\npath = \"backend\"\n"
+    );
 }

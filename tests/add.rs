@@ -1,6 +1,9 @@
 mod common;
 
-use common::{commit_file, git, git_output, git_vmr, init_repo, init_vmr};
+use common::{
+    commit_file, declare, git, git_command, git_output, git_vmr, init_repo,
+    init_vmr
+};
 use predicates::prelude::*;
 use std::fs;
 use std::path::Path;
@@ -470,7 +473,8 @@ fn add_declares_an_undeclared_repo_and_stages_its_changes()
         read(&tmp.path().join(".gitignore")),
         "/backend/\n*.log\n/scratch/\n"
     );
-    assert_eq!(staged_names(tmp.path()), ".gitignore\n.gitvmr");
+    assert_eq!(read(&tmp.path().join(".ignore")), "!/scratch/\n");
+    assert_eq!(staged_names(tmp.path()), ".gitignore\n.gitvmr\n.ignore");
     assert_eq!(staged_names(&tmp.path().join("scratch")), "notes.md");
 }
 
@@ -501,7 +505,7 @@ fn add_of_a_path_inside_an_undeclared_repo_stages_only_that_path()
 }
 
 #[test]
-fn add_all_declares_every_undeclared_repo_that_is_not_ignored()
+fn add_all_leaves_undeclared_repos_undeclared()
 {
     for args in [["add", "-A"].as_slice(), &["add", "."], &["add", "-Af"]]
     {
@@ -525,18 +529,23 @@ fn add_all_declares_every_undeclared_repo_that_is_not_ignored()
             .args(args)
             .assert()
             .success()
-            .stdout("Declared 'api' without a URL\nDeclared 'web'\n")
-            .stderr(predicate::str::is_empty());
+            .stdout(predicate::str::is_empty())
+            .stderr(
+                "warning: skipped 'api', 'web': not declared\n\
+                 hint: use 'git vmr add <path>' to declare a repo, or add it \
+                 to .gitignore\n"
+            );
 
         // Assert: no repo is embedded in the root repo
         assert_eq!(
             staged_names(tmp.path()),
-            ".gitignore\n.gitvmr\nREADME.md",
+            ".gitignore\nREADME.md",
             "{args:?}"
         );
-        assert_eq!(staged_names(&tmp.path().join("api")), "notes.md");
-        assert_eq!(staged_names(&tmp.path().join("web")), "notes.md");
-        assert_eq!(staged_names(&tmp.path().join("local")), "");
+        for name in ["api", "web", "local"]
+        {
+            assert_eq!(staged_names(&tmp.path().join(name)), "");
+        }
     }
 }
 
@@ -705,4 +714,73 @@ fn add_still_reports_declarations_when_staging_fails()
         .failure()
         .stdout("Declared 'scratch' without a URL\n")
         .stderr(predicate::str::contains("missing.md"));
+}
+
+#[test]
+fn add_refuses_to_declare_during_a_manifest_conflict()
+{
+    // Arrange: two branches declare different repos at the same place
+    let tmp = empty_vmr();
+    for (branch, name) in [("one", "api"), ("two", "web")]
+    {
+        git(tmp.path(), ["switch", "--quiet", "--create", branch, "master"]);
+        declare(tmp.path(), &[name]);
+        git(tmp.path(), ["commit", "--quiet", "--all", "-m", name]);
+    }
+    undeclared_repo(tmp.path(), "scratch", None);
+    git_command()
+        .current_dir(tmp.path())
+        .args(["merge", "one"])
+        .output()
+        .expect("failed to run git");
+    let conflicted = read(&tmp.path().join(".gitvmr"));
+    assert!(conflicted.contains("<<<<<<<"));
+
+    // Act + Assert: declaring would resolve the conflict
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "scratch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "error: cannot change unmerged '.gitvmr'"
+        ));
+    assert_eq!(read(&tmp.path().join(".gitvmr")), conflicted);
+
+    // Act + Assert: other commands use the manifest in `HEAD`
+    git_vmr().current_dir(tmp.path()).arg("status").assert().success().stderr(
+        predicate::str::contains(
+            "warning: '.gitvmr' has merge conflicts; using the version \
+                 from HEAD"
+        )
+        .and(predicate::str::contains("'web' declared"))
+    );
+}
+
+#[test]
+fn branches_that_declare_repos_in_different_places_merge_cleanly()
+{
+    // Arrange
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["docs", "server"]);
+    for (branch, name) in [("one", "api"), ("two", "web")]
+    {
+        git(tmp.path(), ["switch", "--quiet", "--create", branch, "master"]);
+        undeclared_repo(tmp.path(), name, None);
+        git_vmr()
+            .current_dir(tmp.path())
+            .args(["add", name])
+            .assert()
+            .success();
+        git(tmp.path(), ["commit", "--quiet", "-m", name]);
+    }
+
+    // Act
+    git(tmp.path(), ["merge", "--quiet", "one"]);
+
+    // Assert
+    assert_eq!(
+        read(&tmp.path().join(".gitignore")),
+        "/api/\n/docs/\n/server/\n/web/\n"
+    );
 }

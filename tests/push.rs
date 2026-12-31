@@ -564,15 +564,16 @@ fn wildcard_refspec_is_skipped_as_unclassifiable()
 }
 
 #[test]
-fn url_repository_argument_delegates_the_whole_push()
+fn url_repository_argument_pushes_only_the_root_repo_there()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir_all(&vmr).expect("failed to create vmr dir");
     init_vmr(&vmr, &["backend"]);
-    let (_backend_remote, backend) =
+    let (backend_remote, backend) =
         setup_remote_and_clone(tmp.path(), "backend", "backend.txt");
-    // A URL repository argument passes the whole push through unfiltered.
+    write_commit(&backend, "backend.txt", "changed\n", "change");
+    // The root repo has no remote, which a URL does not need.
     let target = tmp.path().join("remotes").join("target.git");
     init_bare_repo(&target);
 
@@ -583,7 +584,8 @@ fn url_repository_argument_delegates_the_whole_push()
         .success()
         .stdout(predicate::str::contains("skipping").not());
 
-    assert_eq!(head(&target, "master"), head(&backend, "master"));
+    assert_eq!(head(&target, "master"), head(&vmr, "master"));
+    assert_eq!(head(&backend_remote, "master"), head(&backend, "master"));
 }
 
 #[test]

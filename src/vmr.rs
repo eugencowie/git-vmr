@@ -1,13 +1,14 @@
 mod candidate;
-mod gitignore;
+mod ignore;
 mod manifest;
 mod membership;
 mod repo;
 mod url;
 
+use crate::git::Git;
 use anyhow::{Context, Result, anyhow, bail};
 pub use candidate::{Candidate, TRACKED};
-pub use gitignore::Gitignore;
+pub use ignore::IgnoreFiles;
 pub use manifest::{Declaration, Manifest, ManifestEditor, RepoPath};
 pub use membership::{Classification, Membership};
 use path_clean::PathClean;
@@ -137,8 +138,10 @@ impl Vmr
         &self.path
     }
 
-    /// Reads and validates the manifest from the working tree.
-    pub fn manifest(&self) -> Result<Manifest>
+    /// Reads and validates the manifest from the working tree. One left
+    /// unreadable by a merge conflict is read from `HEAD` instead, with a
+    /// warning, so commands keep working while the conflict is resolved.
+    pub fn manifest(&self, git: &Git) -> Result<Manifest>
     {
         // Read manifest
         let path = self.path.join(MANIFEST);
@@ -147,9 +150,55 @@ impl Vmr
         })?;
 
         // Parse and validate manifest
-        Manifest::parse(&text).with_context(|| {
-            format!("fatal: invalid manifest '{}'", path.display())
-        })
+        let invalid = match Manifest::parse(&text)
+        {
+            Ok(manifest) => return Ok(manifest),
+            Err(error) => error.context(format!(
+                "fatal: invalid manifest '{}'",
+                path.display()
+            ))
+        };
+
+        // Fall back to `HEAD` during a conflict, as long as that one is valid
+        let fallback = git
+            .conflicted_manifest(&self.path)
+            .and_then(|text| Manifest::parse(&text).ok());
+        match fallback
+        {
+            Some(manifest) => Ok(manifest.with_warning(
+                "'.gitvmr' has merge conflicts; using the version from HEAD \
+                 until they are resolved"
+                    .to_owned()
+            )),
+            None => Err(invalid)
+        }
+    }
+}
+
+impl Git
+{
+    /// Whether `file` in the repo at `root` has a merge conflict that is not
+    /// marked as resolved.
+    pub fn has_conflict(&self, root: &Path, file: &str) -> Result<bool>
+    {
+        let unmerged =
+            self.stdout(root, ["ls-files", "--unmerged", "--", file])?;
+        Ok(!unmerged.is_empty())
+    }
+
+    /// The manifest `HEAD` holds in the root repo at `root`, if the one in
+    /// the working tree has a merge conflict.
+    fn conflicted_manifest(&self, root: &Path) -> Option<String>
+    {
+        // Require a conflict
+        if !self.has_conflict(root, MANIFEST).ok()?
+        {
+            return None;
+        }
+
+        // Read the version in `HEAD`
+        let text = self.stdout(root, ["show", "HEAD:.gitvmr"]).ok()?;
+        String::from_utf8(text).ok()
     }
 }
 

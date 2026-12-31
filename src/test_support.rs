@@ -3,8 +3,8 @@
 use crate::cli::CliContext;
 use crate::git::Git;
 use crate::vmr::{
-    Declaration, Gitignore, Manifest, ManifestEditor, Repo, RepoKind, RepoPath,
-    RepoUrl
+    Declaration, IgnoreFiles, Manifest, ManifestEditor, Repo, RepoKind,
+    RepoPath, RepoUrl
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ pub(crate) fn root_repo(dir: &Path, declared: &[&str], ignored: &[&str])
     fs::write(dir.join(".gitvmr"), manifest_text(declared)).unwrap();
 
     // Ignore child repos
-    Gitignore::read(dir).ignore(ignored.iter().copied()).unwrap();
+    IgnoreFiles::read(dir).ignore(ignored).unwrap();
 }
 
 /// A manifest declaring `declared` (name = path).

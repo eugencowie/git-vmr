@@ -75,7 +75,7 @@ pub fn run(
         git.rm(repo, repo_paths, &args.options)
     });
 
-    render::after(report, result)
+    render::after(Ok(report), result)
 }
 
 /// Reports undeclaring the child repos at `paths`, with a hint about the
@@ -93,13 +93,13 @@ fn undeclare_report(
         .map(|path| format!("{verb} '{path}'\n"))
         .collect::<String>();
 
-    // Mention what `add -A` does with directories still there
+    // Mention that directories still there are no longer ignored
     let left_behind =
         workspace.children().iter().any(|repo| paths.contains(&repo.path));
     let stderr = if left_behind && !dry_run
     {
-        "hint: its directory is still there, so 'git vmr add -A' will declare \
-         it again unless you delete or ignore it\n"
+        "hint: its directory is still there; delete it, or add it to \
+         .gitignore to keep it as a local repo\n"
             .to_owned()
     }
     else

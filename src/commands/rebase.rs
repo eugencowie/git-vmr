@@ -10,7 +10,9 @@ pub fn run(
 ) -> Result<Rendered>
 {
     // Rebase in each member repo
-    workspace.run(|git, repo| git.rebase(repo, args))
+    workspace.run_root_first("git reset --keep ORIG_HEAD", |git, repo| {
+        git.rebase(repo, args)
+    })
 }
 
 use crate::git::report::{

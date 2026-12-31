@@ -21,11 +21,8 @@ pub fn run(
 
     // Warn that clones will lack child repos declared without a URL,
     // whether or not the push succeeded: pushing is when a VMR is shared
-    let warnings = Rendered {
-        stderr: incomplete_declarations(workspace)?.concat(),
-        ..Rendered::default()
-    };
-    render::after(warnings, result)
+    let warnings = render::warnings(&incomplete_declarations(workspace)?);
+    render::after(Ok(warnings), result)
 }
 
 /// A warning for each child repo that has a remote but no manifest URL. One
@@ -47,8 +44,8 @@ fn incomplete_declarations(workspace: &Workspace) -> Result<Vec<String>>
             git.skip_without_remote(repo).is_ok_and(|skip| skip.is_none());
         Ok(has_remote.then(|| {
             format!(
-                "warning: '{}' has no URL in .gitvmr, so clones of this VMR \
-                 won't include it\n",
+                "'{}' has no URL in .gitvmr, so clones of this VMR won't \
+                 include it",
                 repo.path
             )
         }))
@@ -125,7 +122,8 @@ impl PushPlan
 /// A repository argument that cannot be a configured remote name — git
 /// forbids '/' and ':' in remote names — is a URL or path: there is no
 /// local picture of it, and typing one is the strongest push intent, so
-/// the whole push delegates unfiltered.
+/// the whole push delegates unfiltered. It names one repository, so only the
+/// root repo is pushed there.
 fn is_url(repository: &str) -> bool
 {
     repository.contains('/')
@@ -225,12 +223,28 @@ impl Git
         args: &PushArgs
     ) -> Vec<GitCommandResult>
     {
-        // Skip a repo with no remote configured
-        match self.skip_without_remote(repo)
+        // Push the root repo to a URL even if it has no remote, and child
+        // repos to their own remotes instead
+        let to_url = args.repository.as_deref().is_some_and(is_url);
+        let own_remotes = PushArgs { repository: None, refspecs: Vec::new() };
+        let args = if to_url && repo.kind != RepoKind::Root
         {
-            Ok(Some(skip)) => return vec![Ok(skip)],
-            Ok(None) => (),
-            Err(error) => return vec![Err(error)]
+            &own_remotes
+        }
+        else
+        {
+            args
+        };
+
+        // Skip a repo with no remote configured
+        if !(to_url && repo.kind == RepoKind::Root)
+        {
+            match self.skip_without_remote(repo)
+            {
+                Ok(Some(skip)) => return vec![Ok(skip)],
+                Ok(None) => (),
+                Err(error) => return vec![Err(error)]
+            }
         }
 
         // Plan the push

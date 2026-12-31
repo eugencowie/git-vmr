@@ -76,11 +76,13 @@ fn clone_vmr(
 fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
 {
     // Find the declared child repos that are not cloned
-    let membership = Membership::read(vmr.path(), &vmr.manifest()?)?;
+    let manifest = vmr.manifest(git)?;
+    let warnings = render::warnings(manifest.warnings());
+    let membership = Membership::read(vmr.path(), &manifest)?;
     let missing = membership.missing();
     if missing.is_empty()
     {
-        return Ok(Rendered::default());
+        return Ok(warnings);
     }
 
     // Read the root repo's URL, which relative URLs resolve against
@@ -96,14 +98,14 @@ fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
         .collect();
 
     // Report against every member repo, the new ones included
-    render::outcomes(
-        outcomes,
-        membership
-            .members()
-            .iter()
-            .map(|repo| repo.path.as_str())
-            .chain(missing.iter().map(|declaration| declaration.path.as_str()))
-    )
+    let result =
+        render::outcomes(
+            outcomes,
+            membership.members().iter().map(|repo| repo.path.as_str()).chain(
+                missing.iter().map(|declaration| declaration.path.as_str())
+            )
+        );
+    render::after(Ok(warnings), result)
 }
 
 /// Clone a virtual monorepo into a new directory

@@ -21,8 +21,8 @@ pub const TRACKED: &str = "the root repo tracks files under it";
 impl Candidate
 {
     /// Assesses the undeclared repo `name` against `membership`. Its name
-    /// and path are both its directory name, and its URL its `origin`, if it
-    /// has one.
+    /// and path are both its directory name, and its URL its `origin`
+    /// without any credentials, if it has one.
     pub fn assess(
         git: &Git,
         membership: &Membership,
@@ -61,7 +61,8 @@ impl Candidate
         // Take its origin URL, if it has a non-empty one
         let url = git
             .origin_url(&root.join(name))?
-            .and_then(|url| RepoUrl::parse(url).ok());
+            .and_then(|url| RepoUrl::parse(url).ok())
+            .map(RepoUrl::without_credentials);
 
         Ok(Candidate::Declarable(Declaration {
             name: name.to_owned(),

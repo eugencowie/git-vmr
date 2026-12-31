@@ -50,7 +50,7 @@ fn status_errors_on_an_invalid_manifest()
     // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &[]);
-    fs::write(tmp.path().join(".gitvmr"), "[repo.backend]\nulr = \"u\"\n")
+    fs::write(tmp.path().join(".gitvmr"), "[repo.backend]\nurl = \"u\"\n")
         .expect("failed to write manifest");
 
     // Act + Assert
@@ -62,7 +62,7 @@ fn status_errors_on_an_invalid_manifest()
         .stdout(predicate::str::is_empty())
         .stderr(
             predicate::str::starts_with("fatal: invalid manifest")
-                .and(predicate::str::contains("unknown field `ulr`"))
+                .and(predicate::str::contains("missing field `path`"))
         );
 }
 
@@ -87,6 +87,14 @@ fn status_warns_about_declared_repos_that_are_not_cloned()
             "warning: 'api' declared in .gitvmr but not cloned; run 'git vmr \
              clone' to clone them\n"
         );
+
+    // Act + Assert: other commands do not
+    git_vmr()
+        .current_dir(tmp.path())
+        .arg("diff")
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
 
     // Act + Assert: routing into the missing repo fails
     git_vmr()

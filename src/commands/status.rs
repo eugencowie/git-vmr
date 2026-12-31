@@ -1,6 +1,6 @@
 use crate::cli::CliContext;
 use crate::render::{
-    CHANGED, Rendered, STAGED, SuffixPolicy, paint, repo_list_suffix
+    self, CHANGED, Rendered, STAGED, SuffixPolicy, paint, repo_list_suffix
 };
 use crate::workspace::Workspace;
 use anyhow::Result;
@@ -17,8 +17,11 @@ pub fn run(workspace: &Workspace, context: &CliContext) -> Result<Rendered>
         .flatten()
         .collect::<Vec<_>>();
 
-    // Render status output
-    Ok(render(&statuses, display_name, working_dir).into())
+    // Render status output, and warn about child repos it leaves out
+    Ok(Rendered {
+        stdout: render(&statuses, display_name, working_dir),
+        ..render::warnings(&workspace.missing_warnings())
+    })
 }
 
 use crate::git::{self, Git, Head};

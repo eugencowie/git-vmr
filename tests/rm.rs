@@ -474,8 +474,8 @@ fn rm_cached_undeclares_a_child_repo_and_keeps_its_directory()
         .success()
         .stdout("Undeclared 'backend'\n")
         .stderr(
-            "hint: its directory is still there, so 'git vmr add -A' will \
-             declare it again unless you delete or ignore it\n"
+            "hint: its directory is still there; delete it, or add it to \
+             .gitignore to keep it as a local repo\n"
         );
 
     // Assert
@@ -485,7 +485,8 @@ fn rm_cached_undeclares_a_child_repo_and_keeps_its_directory()
          \"file:///remotes/frontend.git\"\n"
     );
     assert_eq!(read(&tmp.path().join(".gitignore")), "/frontend/\n");
-    assert_eq!(staged_names(tmp.path()), ".gitignore\n.gitvmr");
+    assert_eq!(read(&tmp.path().join(".ignore")), "!/frontend/\n");
+    assert_eq!(staged_names(tmp.path()), ".gitignore\n.gitvmr\n.ignore");
     assert!(tmp.path().join("backend/README.md").exists());
     assert_eq!(staged_names(&tmp.path().join("backend")), "");
     assert_eq!(staged_names(&tmp.path().join("frontend")), "README.md");

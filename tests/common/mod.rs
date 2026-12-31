@@ -133,12 +133,12 @@ pub fn init_vmr(path: &Path, repos: &[&str])
 
     // Declare child repos and commit the declarations
     declare(path, repos);
-    git(path, ["add", ".gitvmr", ".gitignore"]);
+    git(path, ["add", ".gitvmr", ".gitignore", ".ignore"]);
     git(path, ["commit", "--quiet", "-m", "Declare child repos"]);
 }
 
 /// Rewrites the VMR root's manifest to declare exactly `repos` (name =
-/// path, with `file://` URLs) and its `.gitignore` to ignore them.
+/// path, with `file://` URLs) and its ignore files to match.
 pub fn declare(path: &Path, repos: &[&str])
 {
     // Write manifest
@@ -158,6 +158,11 @@ pub fn declare(path: &Path, repos: &[&str])
         repos.iter().map(|repo| format!("/{repo}/\n")).collect::<String>();
     fs::write(path.join(".gitignore"), gitignore)
         .expect("failed to write .gitignore");
+
+    // Write .ignore
+    let ignore =
+        repos.iter().map(|repo| format!("!/{repo}/\n")).collect::<String>();
+    fs::write(path.join(".ignore"), ignore).expect("failed to write .ignore");
 }
 
 /// How the CLI shows the directory it was run from: the process working dir,

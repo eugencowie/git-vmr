@@ -1,11 +1,11 @@
 mod declaring;
 mod routing;
 
-use crate::git::{Git, GitCommandResult, stderr};
+use crate::git::{Git, GitCommandResult, RepoOutcome};
 use crate::render::{self, Rendered};
-use crate::vmr::{Classification, Gitignore, Manifest, Membership, Vmr};
+use crate::vmr::{Classification, IgnoreFiles, Manifest, Membership, Vmr};
 pub use crate::vmr::{Repo, RepoKind};
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 use routing::Router;
 pub use routing::{AggregatePolicy, Scope};
@@ -31,13 +31,9 @@ impl<'a> Workspace<'a>
     /// and noting load warnings.
     pub fn open(git: &'a Git, working_dir: &Path) -> Result<Workspace<'a>>
     {
-        // Discover VMR and read its manifest
+        // Discover VMR and snapshot its membership
         let vmr = Vmr::find(working_dir)?;
-        let manifest = vmr.manifest()?;
-
-        // Snapshot membership and note load warnings
-        let membership = Membership::read(vmr.path(), &manifest)?;
-        let warnings = load_warnings(git, vmr.path(), &manifest, &membership);
+        let (membership, warnings) = snapshot(git, &vmr)?;
 
         Ok(Self {
             git,
@@ -92,7 +88,15 @@ impl<'a> Workspace<'a>
         paths: impl Iterator<Item = &'p str>
     ) -> Result<Vec<&'p str>>
     {
-        unignored(self.git, self.root(), paths)
+        IgnoreFiles::read(self.root()).unignored(self.git, paths)
+    }
+
+    /// Warnings about the declared repos that are not cloned. Not load
+    /// warnings: leaving a repo out is a choice, so only the commands that
+    /// show or change the membership mention it.
+    pub fn missing_warnings(&self) -> Vec<String>
+    {
+        missing_warnings(&self.membership)
     }
 
     /// Runs a git operation in every member repo in parallel, then renders
@@ -101,6 +105,73 @@ impl<'a> Workspace<'a>
     where F: Fn(&Git, &Repo) -> GitCommandResult + Sync
     {
         self.run_in(self.membership.members(), op)
+    }
+
+    /// Runs a git operation that can change the manifest: in the root repo,
+    /// then in parallel in the child repos its manifest declares afterwards.
+    /// Renders the aggregated outcomes. If the root repo ends up without a
+    /// usable manifest, no child repo is touched, and `undo` is suggested as
+    /// the git command that takes the root repo back.
+    pub fn run_root_first<F>(&self, undo: &str, op: F) -> Result<Rendered>
+    where F: Fn(&Git, &Repo) -> GitCommandResult + Sync
+    {
+        // Run it in the root repo
+        let root = &self.members()[0];
+        let root_outcome = op(self.git, root);
+        let moved = matches!(root_outcome, Ok(RepoOutcome::Success(_)));
+
+        // Read the resulting membership, stopping if there is none
+        let reread = Vmr::at(self.root()).and_then(|vmr| {
+            let vmr = vmr.ok_or_else(|| {
+                anyhow!("fatal: the root repo now has no .gitvmr manifest")
+            })?;
+            snapshot(self.git, &vmr)
+        });
+        let (membership, warnings) = match reread
+        {
+            Ok(reread) => reread,
+            Err(error) =>
+            {
+                let hint = if moved
+                {
+                    format!("\nhint: use '{undo}' in the root repo to go back")
+                }
+                else
+                {
+                    String::new()
+                };
+                return render::after(
+                    render::outcomes(vec![root_outcome], [root.path.as_str()]),
+                    Err(anyhow!("{error:#}\nno child repo was changed{hint}"))
+                );
+            }
+        };
+
+        // Run it in the child repos
+        let children = membership.children();
+        let outcomes = std::iter::once(root_outcome)
+            .chain(
+                children
+                    .par_iter()
+                    .map(|repo| op(self.git, repo))
+                    .collect::<Vec<_>>()
+            )
+            .collect();
+        let result = render::outcomes(
+            outcomes,
+            membership.members().iter().map(|repo| repo.path.as_str())
+        );
+
+        // Warn about what changed in the manifest
+        let mut warnings = warnings
+            .into_iter()
+            .filter(|warning| !self.warnings.contains(warning))
+            .collect::<Vec<_>>();
+        if membership.missing() != self.membership.missing()
+        {
+            warnings.extend(missing_warnings(&membership));
+        }
+        render::after(Ok(render::warnings(&warnings)), result)
     }
 
     /// Runs a git operation in an explicit subset of member repos in
@@ -220,18 +291,19 @@ impl<'a> Workspace<'a>
     }
 }
 
-/// The load warnings for a workspace's members: declared repos that are
-/// not cloned, and declared repos the root repo does not ignore. Neither
-/// fails the command, and nor does failing to check.
-fn load_warnings(
-    git: &Git,
-    root: &Path,
-    manifest: &Manifest,
-    membership: &Membership
-) -> Vec<String>
+/// Reads the manifest of `vmr` and the membership it declares, noting load
+/// warnings.
+fn snapshot(git: &Git, vmr: &Vmr) -> Result<(Membership, Vec<String>)>
 {
-    // Warn about declared repos that are not cloned, apart from those with
-    // no URL to clone them from
+    let manifest = vmr.manifest(git)?;
+    let membership = Membership::read(vmr.path(), &manifest)?;
+    Ok((membership, load_warnings(git, vmr.path(), &manifest)))
+}
+
+/// Warnings about the declared repos in `membership` that are not cloned.
+fn missing_warnings(membership: &Membership) -> Vec<String>
+{
+    // Set apart those with no URL to clone them from
     let mut warnings = Vec::new();
     let (cloneable, without_url): (Vec<_>, Vec<_>) = membership
         .missing()
@@ -253,70 +325,35 @@ fn load_warnings(
         }
     }
 
+    warnings
+}
+
+/// The load warnings for a workspace: what its manifest warns about, and the
+/// declared repos the root repo does not ignore. Neither fails the command,
+/// and nor does failing to check.
+fn load_warnings(git: &Git, root: &Path, manifest: &Manifest) -> Vec<String>
+{
+    // Take the manifest's own warnings
+    let mut warnings = manifest.warnings().to_vec();
+
     // Warn about declared repos the root repo does not ignore
     let declared = manifest
         .declarations()
         .iter()
         .map(|declaration| declaration.path.as_str());
-    match unignored(git, root, declared)
+    match IgnoreFiles::read(root).unignored(git, declared)
     {
         Ok(unignored) => warnings.extend(unignored.into_iter().map(|path| {
             format!(
                 "'{path}' is not ignored by the root repo; add '{}' to \
                  .gitignore",
-                Gitignore::line(path)
+                IgnoreFiles::line(path)
             )
         })),
         Err(error) => warnings.push(format!("{error:#}"))
     }
 
     warnings
-}
-
-/// Those of `paths`, directories at the VMR root, that the root repo does
-/// not ignore. A
-/// `.gitignore` line that git-vmr would write settles a path without
-/// spawning git; only the rest go through one `git check-ignore`, so
-/// hand-written patterns still count.
-fn unignored<'p>(
-    git: &Git,
-    root: &Path,
-    paths: impl Iterator<Item = &'p str>
-) -> Result<Vec<&'p str>>
-{
-    // Settle paths with a git-vmr ignore line without spawning git
-    let gitignore = Gitignore::read(root);
-    let unlisted =
-        paths.filter(|path| !gitignore.has_line(path)).collect::<Vec<_>>();
-    if unlisted.is_empty()
-    {
-        return Ok(unlisted);
-    }
-
-    // Ask git about the rest; trailing slashes mark each path as a
-    // directory for pattern matching
-    let output = git.output(
-        root,
-        ["check-ignore", "--"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(unlisted.iter().map(|path| format!("{path}/")))
-    )?;
-    if !matches!(output.status.code(), Some(0 | 1))
-    {
-        bail!(
-            "failed to check which child repos are ignored: {}",
-            stderr(&output)
-        );
-    }
-
-    // Keep the paths git did not report as ignored
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let ignored = stdout
-        .lines()
-        .map(|line| line.trim_end_matches('/'))
-        .collect::<Vec<_>>();
-    Ok(unlisted.into_iter().filter(|path| !ignored.contains(path)).collect())
 }
 
 /// Paths as a quoted, comma-separated list.
@@ -353,7 +390,7 @@ mod tests
     }
 
     #[test]
-    fn open_warns_once_about_declared_repos_that_are_not_cloned()
+    fn missing_warnings_name_the_declared_repos_that_are_not_cloned()
     {
         // Arrange: `docs` exists but is not a Git repository
         let tmp = tempfile::tempdir().unwrap();
@@ -375,7 +412,8 @@ mod tests
                 .collect::<Vec<_>>(),
             ["backend"]
         );
-        assert_eq!(workspace.warnings(), [
+        assert!(workspace.warnings().is_empty());
+        assert_eq!(workspace.missing_warnings(), [
             "'api', 'docs' declared in .gitvmr but not cloned; run 'git vmr \
              clone' to clone them"
         ]);
@@ -434,12 +472,14 @@ mod tests
     {
         // Arrange
         let tmp = vmr_fixture();
-        fs::write(
-            tmp.path().join(".gitvmr"),
-            "[repo.x]\npath = \"x\"\nulr = \"u\"\n"
-        )
-        .unwrap();
-        let git = Git::with(ScriptedFake::new());
+        fs::write(tmp.path().join(".gitvmr"), "[repo.x]\npath = \"x/y\"\n")
+            .unwrap();
+        let git = Git::with(ScriptedFake::new().on(
+            ["ls-files", "--unmerged", "--", ".gitvmr"],
+            0,
+            "",
+            ""
+        ));
 
         // Act
         let Err(err) = Workspace::open(&git, tmp.path())
@@ -451,7 +491,28 @@ mod tests
         // Assert
         let message = format!("{err:#}");
         assert!(message.starts_with("fatal: invalid manifest"), "{message}");
-        assert!(message.contains("unknown field `ulr`"), "{message}");
+    }
+
+    #[test]
+    fn open_warns_about_unknown_manifest_keys()
+    {
+        // Arrange
+        let tmp = vmr_fixture();
+        fs::write(
+            tmp.path().join(".gitvmr"),
+            "version = 2\n[repo.backend]\npath = \"backend\"\nulr = \"u\"\n"
+        )
+        .unwrap();
+        let git = Git::with(ScriptedFake::new());
+
+        // Act
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
+
+        // Assert
+        assert_eq!(workspace.warnings(), [
+            "ignoring unknown key 'version' in .gitvmr",
+            "ignoring unknown key 'repo.backend.ulr' in .gitvmr"
+        ]);
     }
 
     #[test]

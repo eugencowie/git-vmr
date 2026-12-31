@@ -30,7 +30,7 @@ pub fn run(
 
     // Report the declarations even if staging fails: they stand
     let result = stage(&workspace, scope, &plan, &args.options);
-    render::after(plan.report, result)
+    render::after(Ok(plan.report), result)
 }
 
 /// Stages routed paths in each owning member repo, keeping other repos out of
@@ -100,6 +100,8 @@ struct DeclarePlan
     /// Undeclared repos to keep out of the root repo, which `git add` would
     /// otherwise embed there.
     left_out: Vec<String>,
+    /// Those of `left_out` that would be declared if named.
+    declarable: Vec<String>,
     /// The declarations made and the repos skipped.
     report: Rendered
 }
@@ -156,6 +158,18 @@ impl DeclarePlan
             }
         }
 
+        // Mention those that only have to be named
+        if !plan.declarable.is_empty()
+        {
+            let names = plan.declarable.join("', '");
+            let _ = writeln!(
+                plan.report.stderr,
+                "warning: skipped '{names}': not declared\n\
+                 hint: use 'git vmr add <path>' to declare a repo, or add it \
+                 to .gitignore"
+            );
+        }
+
         Ok(plan)
     }
 
@@ -176,24 +190,21 @@ impl DeclarePlan
         bail!("error: cannot declare '{name}': {reason}");
     }
 
-    /// Declares a repo the scope only covers, or leaves it undeclared:
-    /// silently if it is ignored, which is how a repo stays local, otherwise
-    /// with a warning.
+    /// Leaves a repo that the scope only covers undeclared: silently if it is
+    /// ignored, which is how a repo stays local, otherwise with a warning.
     fn cover(&mut self, candidate: Candidate, name: &str, is_ignored: bool)
     {
-        // Declare it, or keep it out of the root repo unless its files
-        // already belong there
+        // Keep it out of the root repo unless its files already belong there
         let reason = match candidate
         {
-            Candidate::Declarable(declaration) if !is_ignored =>
-            {
-                self.declare(declaration);
-                return;
-            }
             Candidate::Tracked => TRACKED.to_owned(),
             Candidate::Declarable(_) =>
             {
                 self.left_out.push(name.to_owned());
+                if !is_ignored
+                {
+                    self.declarable.push(name.to_owned());
+                }
                 return;
             }
             Candidate::Undeclarable(reason) =>

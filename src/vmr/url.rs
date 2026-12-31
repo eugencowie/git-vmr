@@ -23,6 +23,31 @@ impl RepoUrl
         &self.0
     }
 
+    /// The URL without a user name or password if it is an HTTP one, where
+    /// they are often a personal access token. Other URLs keep theirs: the
+    /// `git` in `git@host:path` is needed and no secret.
+    pub fn without_credentials(self) -> RepoUrl
+    {
+        // Require an HTTP URL
+        let Some((scheme, rest)) = self.0.split_once("://")
+        else
+        {
+            return self;
+        };
+        if !["http", "https"].contains(&scheme.to_ascii_lowercase().as_str())
+        {
+            return self;
+        }
+
+        // Drop everything up to the last `@` before the path
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        match rest[..end].rfind('@')
+        {
+            Some(at) => RepoUrl(format!("{scheme}://{}", &rest[at + 1..])),
+            None => self
+        }
+    }
+
     /// Whether the URL is relative to the root repo's, as a URL starting
     /// with `./` or `../` is.
     fn is_relative(&self) -> bool
@@ -233,6 +258,28 @@ mod tests
     fn root_url_of(url: &str) -> RootUrl
     {
         RootUrl(Some(url.to_owned()))
+    }
+
+    #[test]
+    fn drops_credentials_from_http_urls_only()
+    {
+        for (url, expected) in [
+            ("https://user:token@host/org/x.git", "https://host/org/x.git"),
+            ("HTTP://token@host:8080/x", "HTTP://host:8080/x"),
+            ("https://a@b@host", "https://host"),
+            ("https://host/@scope/x.git", "https://host/@scope/x.git"),
+            ("ssh://git@host/x.git", "ssh://git@host/x.git"),
+            ("git@host:x.git", "git@host:x.git"),
+            ("../x.git", "../x.git")
+        ]
+        {
+            // Act
+            let url =
+                RepoUrl::parse(url.to_owned()).unwrap().without_credentials();
+
+            // Assert
+            assert_eq!(url.as_str(), expected);
+        }
     }
 
     #[test]

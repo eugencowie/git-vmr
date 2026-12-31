@@ -11,7 +11,8 @@ use toml_edit::{DocumentMut, Item, Table, value};
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Manifest
 {
-    declarations: Vec<Declaration>
+    declarations: Vec<Declaration>,
+    warnings: Vec<String>
 }
 
 /// One child repo as the manifest declares it.
@@ -42,6 +43,10 @@ impl Manifest
     {
         // Parse TOML
         let raw: RawManifest = toml::from_str(text)?;
+        let warnings = unknown_keys(text)?
+            .into_iter()
+            .map(|key| format!("ignoring unknown key '{key}' in .gitvmr"))
+            .collect();
 
         // Check for duplicate paths in file order, so the later declaration
         // is the one reported
@@ -71,7 +76,20 @@ impl Manifest
             .collect::<Vec<_>>();
         declarations.sort_by(|a, b| a.path.cmp(&b.path));
 
-        Ok(Manifest { declarations })
+        Ok(Manifest { declarations, warnings })
+    }
+
+    /// The manifest with another warning to raise about it.
+    pub fn with_warning(mut self, warning: String) -> Manifest
+    {
+        self.warnings.push(warning);
+        self
+    }
+
+    /// Warnings about the manifest that do not stop it from being used.
+    pub fn warnings(&self) -> &[String]
+    {
+        &self.warnings
     }
 
     /// The declarations, sorted by path.
@@ -79,6 +97,35 @@ impl Manifest
     {
         &self.declarations
     }
+}
+
+/// The dotted names of the keys in the manifest `text` that git-vmr does not
+/// know. They are no error, so that a key added by a later version does not
+/// lock out this one.
+fn unknown_keys(text: &str) -> Result<Vec<String>>
+{
+    // Collect the top-level ones
+    let document: toml::Table = toml::from_str(text)?;
+    let mut unknown = document
+        .keys()
+        .filter(|key| *key != "repo")
+        .cloned()
+        .collect::<Vec<_>>();
+
+    // Collect those in each declaration
+    let declarations =
+        document.get("repo").and_then(toml::Value::as_table).into_iter();
+    for (name, declaration) in declarations.flatten()
+    {
+        let keys =
+            declaration.as_table().into_iter().flat_map(toml::Table::keys);
+        unknown.extend(
+            keys.filter(|key| !["path", "url"].contains(&key.as_str()))
+                .map(|key| format!("repo.{name}.{key}"))
+        );
+    }
+
+    Ok(unknown)
 }
 
 /// The 1-based line of a byte offset in `text`.
@@ -132,23 +179,82 @@ impl ManifestEditor
         ManifestEditor { document }
     }
 
-    /// Appends a `[repo.<name>]` table declaring a child repo.
+    /// Adds a `[repo.<name>]` table declaring a child repo, before the first
+    /// one whose name sorts after it. In name order, branches that each
+    /// declare a repo often merge without a conflict; at the end of the file
+    /// they never would.
     pub fn declare(&mut self, declaration: &Declaration)
     {
-        // Build table, after a blank line unless it is the first
+        // Build table
         let mut table = Table::new();
         table.insert("path", value(declaration.path.as_str()));
         if let Some(url) = &declaration.url
         {
             table.insert("url", value(url.as_str()));
         }
-        if !self.is_empty()
+
+        // Find the tables in file order, and the one to go before
+        let mut order = self
+            .repos()
+            .iter()
+            .filter_map(|(name, item)| {
+                Some((item.as_table()?.position()?, name.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        order.sort();
+        let next = order.iter().position(|(_, name)| *name > declaration.name);
+
+        // Separate it from the table before it with a blank line. The first
+        // table takes over the comment heading the file
+        let prefix = match next
         {
-            table.decor_mut().set_prefix("\n");
-        }
+            Some(0) => self.take_heading(&order[0].1),
+            _ if self.is_empty() => String::new(),
+            _ => "\n".to_owned()
+        };
+        table.decor_mut().set_prefix(prefix);
+
+        // Make room for it, or put it after everything else
+        let document = self.document.as_table_mut();
+        let position = match next
+        {
+            Some(next) => order[next].0,
+            None => last_position(document) + 1
+        };
+        shift_positions(document, position);
+        table.set_position(Some(position));
 
         // Add it under `[repo]`
         self.repos().insert(&declaration.name, Item::Table(table));
+    }
+
+    /// Takes the comment that heads the file from its first table, `name`:
+    /// everything up to the last blank line before it. A comment directly
+    /// above the table describes that table, so it stays.
+    fn take_heading(&mut self, name: &str) -> String
+    {
+        // Split the text before the table
+        let Some(table) =
+            self.repos().get_mut(name).and_then(Item::as_table_mut)
+        else
+        {
+            return String::new();
+        };
+        let prefix = table
+            .decor()
+            .prefix()
+            .and_then(|prefix| prefix.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let (heading, own) = match prefix.rfind("\n\n")
+        {
+            Some(blank) => prefix.split_at(blank + 2),
+            None => ("", prefix.as_str())
+        };
+
+        // Leave a blank line and the table's own comment
+        table.decor_mut().set_prefix(format!("\n{own}"));
+        heading.to_owned()
     }
 
     /// Removes the table declaring the child repo at `path`.
@@ -173,6 +279,35 @@ impl ManifestEditor
     }
 }
 
+/// The position in the file of the last table under `table`, itself included.
+fn last_position(table: &Table) -> isize
+{
+    table
+        .iter()
+        .filter_map(|(_, item)| item.as_table())
+        .map(last_position)
+        .chain(table.position())
+        .max()
+        .unwrap_or_default()
+}
+
+/// Moves every table under `table` at or after `from` one position down.
+fn shift_positions(table: &mut Table, from: isize)
+{
+    for (_, item) in table.iter_mut()
+    {
+        if let Some(inner) = item.as_table_mut()
+        {
+            if let Some(position) = inner.position()
+                && position >= from
+            {
+                inner.set_position(Some(position + 1));
+            }
+            shift_positions(inner, from);
+        }
+    }
+}
+
 impl fmt::Display for ManifestEditor
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
@@ -184,7 +319,6 @@ impl fmt::Display for ManifestEditor
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawManifest
 {
     #[serde(default)]
@@ -192,7 +326,6 @@ struct RawManifest
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawDeclaration
 {
     path: Spanned<RepoPath>,
@@ -385,14 +518,51 @@ mod tests
     }
 
     #[test]
-    fn rejects_unknown_keys()
+    fn warns_about_unknown_keys()
     {
         // Act
-        let err = Manifest::parse("[repo.x]\npath = \"x\"\nulr = \"u\"\n")
-            .unwrap_err();
+        let manifest = Manifest::parse(
+            "version = 2\n[repo.x]\npath = \"x\"\nulr = \"u\"\n"
+        )
+        .unwrap();
 
         // Assert
-        assert!(format!("{err:#}").contains("unknown field `ulr`"));
+        assert_eq!(manifest.declarations()[0].path.as_str(), "x");
+        assert_eq!(manifest.warnings(), [
+            "ignoring unknown key 'version' in .gitvmr",
+            "ignoring unknown key 'repo.x.ulr' in .gitvmr"
+        ]);
+    }
+
+    #[test]
+    fn editor_declares_in_name_order()
+    {
+        // Arrange: one comment heads the file, the others describe a repo
+        let mut editor = ManifestEditor::parse(
+            "# Our repos\n\n# The API\n[repo.api]\npath = \"api\"\n\n\
+             # The site\n[repo.web]\npath = \"web\"\n"
+        )
+        .unwrap();
+
+        // Act
+        for name in ["zed", "docs", "aaa"]
+        {
+            editor.declare(&Declaration {
+                name: name.to_owned(),
+                path: RepoPath::parse(name.to_owned()).unwrap(),
+                url: None
+            });
+        }
+
+        // Assert
+        assert_eq!(
+            editor.to_string(),
+            "# Our repos\n\n[repo.aaa]\npath = \"aaa\"\n\n\
+             # The API\n[repo.api]\npath = \"api\"\n\n\
+             [repo.docs]\npath = \"docs\"\n\n\
+             # The site\n[repo.web]\npath = \"web\"\n\n\
+             [repo.zed]\npath = \"zed\"\n"
+        );
     }
 
     #[test]
@@ -426,8 +596,8 @@ mod tests
         let text = editor.to_string();
         assert_eq!(
             text,
-            "[repo.\"lib.foo\"]\npath = \"foo\"\nurl = \"../foo.git\"\n\n\
-             [repo.bar]\npath = \"bar\"\nurl = \"git@host:bar.git\"\n"
+            "[repo.bar]\npath = \"bar\"\nurl = \"git@host:bar.git\"\n\n\
+             [repo.\"lib.foo\"]\npath = \"foo\"\nurl = \"../foo.git\"\n"
         );
         assert_eq!(Manifest::parse(&text).unwrap().declarations(), [
             declaration("bar", "bar", "git@host:bar.git"),

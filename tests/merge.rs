@@ -269,3 +269,32 @@ fn merge_uses_nested_working_dir_and_global_c_option_for_discovery()
         .stderr(predicate::str::is_empty());
     assert!(branch_contains_head(&frontend, "feature/auth"));
 }
+
+#[test]
+fn merge_runs_in_the_child_repos_the_merged_manifest_declares()
+{
+    // Arrange: `feature` declares `api`
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["backend"]);
+    for name in ["api", "backend"]
+    {
+        let repo = tmp.path().join(name);
+        setup_repo_with_initial_commit(&repo);
+        create_mergeable_branch(&repo, "feature");
+    }
+    git(tmp.path(), ["checkout", "--quiet", "-b", "feature"]);
+    declare(tmp.path(), &["api", "backend"]);
+    git(tmp.path(), ["commit", "--quiet", "--all", "-m", "Declare api"]);
+    git(tmp.path(), ["checkout", "--quiet", "master"]);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["merge", "feature"])
+        .assert()
+        .success();
+
+    // Assert
+    assert!(branch_contains_head(&tmp.path().join("api"), "feature"));
+    assert!(branch_contains_head(&tmp.path().join("backend"), "feature"));
+}
