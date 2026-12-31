@@ -4,7 +4,7 @@ use crate::git::report::{
 };
 use crate::git::{Git, GitCommandResult, failure_message};
 use crate::render::{self, Rendered};
-use crate::vmr::{Declaration, Layout, Membership, Repo, Vmr};
+use crate::vmr::{Declaration, Layout, Membership, Repo, RootUrl, Vmr};
 use anyhow::{Result, anyhow, bail};
 use path_clean::PathClean;
 use rayon::prelude::*;
@@ -82,23 +82,16 @@ fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
         return Ok(Rendered::default());
     }
 
-    // Read the root repo's URL, needed only to resolve relative URLs
-    let root_url =
-        if missing.iter().any(|declaration| declaration.url.is_relative())
-        {
-            git.origin_url(&vmr.path)?
-        }
-        else
-        {
-            None
-        };
+    // Read the root repo's URL, which relative URLs resolve against
+    let root_url = RootUrl::read_for(
+        missing.iter().map(|declaration| &declaration.url),
+        || git.origin_url(&vmr.path)
+    )?;
 
     // Clone them in parallel
     let outcomes = missing
         .par_iter()
-        .map(|declaration| {
-            git.clone_child(&vmr.path, declaration, root_url.as_deref())
-        })
+        .map(|declaration| git.clone_child(&vmr.path, declaration, &root_url))
         .collect();
 
     // Report against every member repo, the new ones included
@@ -209,12 +202,12 @@ impl Git
         &self,
         root: &Path,
         declaration: &Declaration,
-        root_url: Option<&str>
+        root_url: &RootUrl
     ) -> GitCommandResult
     {
         // Resolve URL
         let repo = Repo::child(root, declaration);
-        let url = match declaration.url.resolve(root_url)
+        let url = match root_url.resolve(&declaration.url)
         {
             Ok(url) => url,
             Err(error) =>

@@ -2,16 +2,18 @@ mod gitignore;
 mod manifest;
 mod membership;
 mod repo;
+mod url;
 
 use anyhow::{Context, Result, anyhow, bail};
 pub use gitignore::Gitignore;
-pub use manifest::{Declaration, Manifest, ManifestEditor, RepoPath, RepoUrl};
+pub use manifest::{Declaration, Manifest, ManifestEditor, RepoPath};
 pub use membership::{Classification, Membership};
 use path_clean::PathClean;
 pub use repo::{Repo, RepoKind};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+pub use url::{RepoUrl, RootUrl};
 
 /// The manifest's file name, at the VMR root.
 pub const MANIFEST: &str = ".gitvmr";
