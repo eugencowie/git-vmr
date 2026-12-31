@@ -20,6 +20,67 @@ irm https://eugencowie.github.io/git-vmr/install.ps1 | iex
 
 </div>
 
+## How it works
+
+A virtual monorepo (VMR) is an ordinary Git repository, the *root repo*, with your other repositories cloned inside it as *child repos*:
+
+```text
+my-vmr/
+├── .git/
+├── .gitvmr       # declares the child repos
+├── .gitignore    # keeps them out of the root repo
+├── .ignore       # keeps them visible to search tools such as ripgrep and fd
+├── README.md     # any other file you want to share
+├── backend/      # child repo
+└── frontend/     # child repo
+```
+
+Commands run across all of them as if they were one repository: `git vmr switch -c feature` creates the branch everywhere, and `git vmr status` shows every change in one list.
+
+The root repo commits a `.gitvmr` file that declares each child repo by name, path and, optionally, URL. A URL starting with `./` or `../` is relative to the root repo's own.
+
+```toml
+[repo.backend]
+path = "backend"
+url = "https://github.com/example/backend.git"
+
+[repo.frontend]
+path = "frontend"
+url = "../frontend.git"
+```
+
+It never records which commit a child repo is at, so child repos stay independent: there are no detached heads, and no pins to update.
+
+### Create a virtual monorepo
+
+Run `git vmr init` in the directory that holds your repositories. It creates the root repo and declares every repository already there. Then commit the result, add a remote, and push:
+
+```sh
+git vmr init
+git add .gitvmr .gitignore .ignore
+git commit -m "Create virtual monorepo"
+git remote add origin <url>
+git push -u origin HEAD
+```
+
+Anyone can now get the whole workspace with `git vmr clone <url>`.
+
+### Add and remove child repos
+
+| To | Run |
+| -- | --- |
+| Declare a repository you cloned or created inside the VMR | `git vmr add <path>` |
+| Stop treating a child repo as part of the VMR, keeping its directory | `git vmr rm --cached <path>` |
+| Clone the child repos that are declared but missing, for example after a pull | `git vmr clone` |
+
+`add` and `rm --cached` only stage the change to `.gitvmr`; commit it like any other. `git vmr add -A` never declares a repository, and mentions those it skipped. To keep one local without being reminded, add it to `.gitignore`.
+
+Each branch has its own `.gitvmr`. `switch`, `pull`, `merge`, `rebase` and `reset` therefore run in the root repo first, then in the child repos its `.gitvmr` now declares.
+
+### Upgrade from 0.12 or earlier
+
+Earlier versions had no root repo, and found child repos by looking for them. To convert a VMR, run `git vmr init` in its root and commit the result as above. First remove any worktrees made with `git vmr worktree add`, using `git worktree remove` in each repository, and create them again afterwards.
+
 ## Commands
 
 These are common git-vmr commands used in various situations:
@@ -30,6 +91,7 @@ These are common git-vmr commands used in various situations:
 | ------- | ----------- | ---------- |
 | [clone](https://github.com/eugencowie/git-vmr/blob/main/docs/parity/git-clone.md) | Clone a virtual monorepo into a new directory | ✅ |
 | [init](https://github.com/eugencowie/git-vmr/blob/main/docs/parity/git-init.md) | Create an empty virtual monorepo or reinitialize an existing one | ✅ |
+| [worktree](https://github.com/eugencowie/git-vmr/blob/main/docs/parity/git-worktree.md) | Manage multiple working trees | ✅ |
 
 ### Work on the current change
 

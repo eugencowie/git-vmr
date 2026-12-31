@@ -23,11 +23,11 @@ The `.gitvmr` file committed in the root repo, declaring each child repo by name
 _Avoid_: marker, config, lockfile
 
 **Membership**:
-Which Git repositories at a VMR root are member repos, fixed when a workspace opens: the root repo and the cloned child repos are; missing child repos (declared, not on disk) and undeclared repos (first-level Git repositories the manifest does not declare) are not.
+Which Git repositories at a VMR root are member repos, read from the manifest when a workspace opens: the root repo and the cloned child repos are; missing child repos (declared, not on disk) and undeclared repos (first-level Git repositories the manifest does not declare) are not.
 _Avoid_: member set, repo scan
 
 **Workspace**:
-A VMR opened by one command: the working dir it was opened from and the member repos declared at that moment, held fixed for the duration of the command, plus the means to run git across them. The disk can change mid-command; the workspace cannot — except through the command's own declarations, which are applied before any fan-out so the command runs over the resulting membership.
+A VMR opened by one command: the working dir it was opened from and the member repos declared at that moment, held fixed for the duration of the command, plus the means to run git across them. The disk can change mid-command; the workspace cannot — except through the command's own declarations, which are applied before any fan-out so the command runs over the resulting membership. A command that can change the manifest through git runs root first instead.
 _Avoid_: VMR (when the fixed, opened view is meant), context, session
 
 **Child repo**:
@@ -39,8 +39,16 @@ A Git repository below the first level of a VMR root, outside every child repo. 
 _Avoid_: embedded repo, sub-repo
 
 **Declare / undeclare**:
-Making a Git repository inside the VMR root a child repo, or ceasing to: declaring writes its manifest entry and ignore line, undeclaring removes both, and either stages the change in the root repo. Declaring happens through `add` — explicitly, or implicitly for undeclared, unignored repos the scope covers; undeclaring only through `rm --cached` on a child root.
+Making a Git repository inside the VMR root a child repo, or ceasing to: declaring writes its manifest entry and ignore lines, undeclaring removes them, and either stages the change in the root repo. Both only happen to a repo the user names: declaring through `add`, undeclaring through `rm --cached` on a child root. `init` declares the repos already there.
 _Avoid_: register, attach, adopt
+
+**Ignore lines**:
+What the root repo's ignore files hold for each child repo: `/<path>/` in `.gitignore` keeps it out of the root repo, and `!/<path>/` in `.ignore` keeps it visible to search tools that read both.
+_Avoid_: exclude, ignore entry
+
+**Root first**:
+How `switch`, `pull`, `merge`, `rebase`, and `reset` run, since they can change the manifest: in the root repo, then in the child repos of the resulting membership. A root repo left without a usable manifest stops the command before any child repo changes.
+_Avoid_: two-phase, staged run
 
 **Workspace command**:
 A command that runs inside an opened workspace — every command except clone

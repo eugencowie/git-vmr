@@ -2,6 +2,8 @@
 
 A child repo's URL lives in two places: the manifest, which is committed and shared, and the child repo's own `origin`, which is local. We treat the manifest URL as the shared recipe for cloning and `origin` as what fetch, pull, and push use. The two may differ, and only an explicit command changes a URL already in the manifest: a remote changed with plain git stays local, and git-vmr neither syncs it nor warns about it. This is git's own model for submodules, where `.gitmodules` and a submodule's `origin` can differ, and `git submodule set-url` changes both on purpose.
 
+Declaring copies `origin` into the manifest without any user name or password in an HTTP URL: the manifest is committed, and they are often a personal access token. Git saves submodule URLs verbatim.
+
 ## Considered Options
 
 - **The manifest is authoritative, and git-vmr keeps every child repo's `origin` in sync** — rejected: it would overwrite deliberate local changes, such as pointing a child repo at a fork.
