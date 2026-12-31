@@ -2,8 +2,8 @@ use crate::git::report::{
     FailureReport, OnEmpty, Streams, SuccessReport, command_result
 };
 use crate::git::{
-    Git, GitCommandResult, Head, ListedWorktree, comparable_path, git_path_arg,
-    main_path, skip_message, succeeded
+    Git, GitCommandResult, Head, ListedWorktree, comparable_path, excluding,
+    git_path_arg, main_path, skip_message, succeeded
 };
 use crate::render::{self, Rendered, outcomes};
 use crate::vmr::{Declaration, Manifest, Membership, Place, RepoKind, Vmr};
@@ -701,16 +701,14 @@ impl Git
     ) -> Result<bool>
     {
         // Leave out child worktrees, untracked where nothing ignores them
-        let excluded = children
-            .iter()
-            .map(|child| format!(":(exclude,literal){}", child.repo.path));
+        let excluded = children.iter().map(|child| excluding(&child.repo.path));
 
         // Run git status
         let status = self.stdout(
             root,
             ["status", "--porcelain", "--", "."]
                 .into_iter()
-                .map(str::to_owned)
+                .map(OsString::from)
                 .chain(excluded)
         )?;
         Ok(!status.is_empty())

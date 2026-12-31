@@ -2,8 +2,8 @@ use crate::cli::CliContext;
 use crate::git::{Git, stderr};
 use crate::render::Rendered;
 use crate::vmr::{
-    self, Candidate, IgnoreFiles, Layout, MANIFEST, Manifest, ManifestEditor,
-    Membership, RepoPath, TRACKED
+    self, Candidate, Declarable, IgnoreFiles, Layout, MANIFEST, Manifest,
+    ManifestEditor, Membership, RepoPath, skipped
 };
 use anyhow::{Context, Result, bail};
 use path_clean::PathClean;
@@ -103,23 +103,23 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
         .unignored(git, membership.undeclared().iter().map(String::as_str))?;
     for name in membership.undeclared()
     {
-        let reason = match Candidate::assess(git, &membership, name)?
+        let candidate = Candidate::assess(git, &membership, name)?;
+        let reason = match candidate.declarable()
         {
-            Candidate::Declarable(_) if !unignored.contains(&name.as_str()) =>
+            Ok(_) if !unignored.contains(&name.as_str()) =>
                 "the root repo ignores it".to_owned(),
-            Candidate::Declarable(declaration) =>
+            Ok(Declarable { declaration, warning }) =>
             {
                 editor.declare(&declaration);
                 let _ =
                     writeln!(rendered.stdout, "{}", declaration.announcement());
+                rendered.stderr.extend(warning);
                 declared.push(declaration.path);
                 continue;
             }
-            Candidate::Tracked => TRACKED.to_owned(),
-            Candidate::Undeclarable(reason) => reason
+            Err(reason) => reason
         };
-        let _ =
-            writeln!(rendered.stderr, "warning: skipped '{name}': {reason}");
+        rendered.stderr.push_str(&skipped(name, &reason));
     }
 
     // Write manifest

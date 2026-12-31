@@ -116,7 +116,7 @@ fn init_declares_repos_without_an_origin_without_a_url()
 {
     // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    child_repo(tmp.path(), "backend", Some("../backend.git"));
+    child_repo(tmp.path(), "backend", Some("https://host/backend.git"));
     child_repo(tmp.path(), "scratch", None);
 
     // Act
@@ -189,7 +189,7 @@ fn init_skips_repos_whose_name_cannot_be_declared()
 {
     // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    child_repo(tmp.path(), "a\\b", Some("../ab.git"));
+    child_repo(tmp.path(), "a\\b", Some("https://host/ab.git"));
 
     // Act
     git_vmr()
@@ -215,9 +215,14 @@ fn init_skips_repos_whose_directory_the_root_repo_tracks()
     init_repo(tmp.path().join("root").as_path());
     let root = tmp.path().join("root");
     commit_file(&root, "vendor/lib.rs");
-    child_repo(&root, "backend", Some("../backend.git"));
+    child_repo(&root, "backend", Some("https://host/backend.git"));
     git(&root.join("vendor"), ["init", "--quiet"]);
-    git(&root.join("vendor"), ["remote", "add", "origin", "../vendor.git"]);
+    git(&root.join("vendor"), [
+        "remote",
+        "add",
+        "origin",
+        "https://host/vendor.git"
+    ]);
 
     // Act
     git_vmr()
@@ -243,8 +248,8 @@ fn init_keeps_an_existing_root_repo_and_gitignore()
     let root = tmp.path().join("root");
     fs::write(root.join(".gitignore"), "target\n/backend/").unwrap();
     commit_file(&root, "README.md");
-    child_repo(&root, "backend", Some("../backend.git"));
-    child_repo(&root, "frontend", Some("../frontend.git"));
+    child_repo(&root, "backend", Some("https://host/backend.git"));
+    child_repo(&root, "frontend", Some("https://host/frontend.git"));
 
     // Act
     git_vmr().current_dir(&root).arg("init").assert().success();
@@ -265,7 +270,7 @@ fn init_converts_a_legacy_vmr()
     fs::create_dir(tmp.path().join(".gitvmr")).expect("failed to create dir");
     fs::write(tmp.path().join(".gitvmr/config"), "[core]\nversion = 0\n")
         .expect("failed to write config");
-    child_repo(tmp.path(), "backend", Some("../backend.git"));
+    child_repo(tmp.path(), "backend", Some("https://host/backend.git"));
 
     // Act
     git_vmr().current_dir(tmp.path()).arg("init").assert().success().stdout(
@@ -287,10 +292,10 @@ fn init_reports_reinitialized_without_changing_anything()
 {
     // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    child_repo(tmp.path(), "backend", Some("../backend.git"));
+    child_repo(tmp.path(), "backend", Some("https://host/backend.git"));
     git_vmr().current_dir(tmp.path()).arg("init").assert().success();
     let manifest = read(&tmp.path().join(".gitvmr"));
-    child_repo(tmp.path(), "frontend", Some("../frontend.git"));
+    child_repo(tmp.path(), "frontend", Some("https://host/frontend.git"));
 
     // Act
     git_vmr()

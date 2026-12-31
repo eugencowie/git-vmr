@@ -7,7 +7,7 @@ mod url;
 
 use crate::git::Git;
 use anyhow::{Context, Result, anyhow, bail};
-pub use candidate::{Candidate, TRACKED};
+pub use candidate::{Candidate, Declarable, skipped};
 pub use ignore::IgnoreFiles;
 pub use manifest::{Declaration, Manifest, ManifestEditor, RepoPath};
 pub use membership::{Classification, Membership, Place};
@@ -15,7 +15,7 @@ use path_clean::PathClean;
 pub use repo::{Repo, RepoKind};
 use std::fs;
 use std::path::{Path, PathBuf};
-pub use url::{RepoUrl, RootUrl};
+pub use url::{RepoUrl, RootUrl, is_dir_sep};
 
 /// The manifest's file name, at the VMR root.
 pub const MANIFEST: &str = ".gitvmr";

@@ -138,19 +138,22 @@ impl Git
             .then(|| skip_message(&repo.path, "no remote".to_owned())))
     }
 
-    /// The repo's `origin` URL as configured, if it has one.
+    /// The repo's `origin` URL as configured, if it has one: the first of
+    /// several, as git fetches from that one and only pushes to the others.
     pub(crate) fn origin_url(&self, repo: &Path) -> Result<Option<String>>
     {
-        // Read the configured URL
+        // Read the configured URLs
         let output =
-            self.output(repo, ["config", "--get", "remote.origin.url"])?;
+            self.output(repo, ["config", "--get-all", "remote.origin.url"])?;
 
         // Exit code 1 means the key is unset
         match output.status.code()
         {
-            Some(0) => Ok(Some(
-                String::from_utf8_lossy(&output.stdout).trim().to_owned()
-            )),
+            Some(0) => Ok(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|url| !url.is_empty())
+                .map(str::to_owned)),
             Some(1) => Ok(None),
             _ => bail!(
                 "fatal: failed to read the 'origin' remote of '{}': {}",
@@ -220,6 +223,12 @@ pub(crate) fn git_path_arg(path: &Path) -> OsString
     {
         path.as_os_str().to_owned()
     }
+}
+
+/// A pathspec that leaves out exactly `path`.
+pub(crate) fn excluding(path: &str) -> OsString
+{
+    OsString::from(format!(":(exclude,literal){path}"))
 }
 
 /// Removes Windows' verbatim prefix, which Git for Windows does not accept,

@@ -6,8 +6,8 @@ use std::path::Path;
 /// What declaring an undeclared repo would do.
 pub enum Candidate
 {
-    /// It can be declared, like this.
-    Declarable(Declaration),
+    /// It can be declared.
+    Declarable(Declarable),
     /// The root repo tracks files under its directory, which git goes on
     /// treating as part of the root repo.
     Tracked,
@@ -15,11 +15,34 @@ pub enum Candidate
     Undeclarable(String)
 }
 
-/// Why a [`Candidate::Tracked`] repo is not declared.
-pub const TRACKED: &str = "the root repo tracks files under it";
+/// How a repo would be declared.
+pub struct Declarable
+{
+    pub declaration: Declaration,
+    /// A line warning about what the declaration leaves out.
+    pub warning: Option<String>
+}
+
+/// The line that warns about leaving the repo `name` undeclared.
+pub fn skipped(name: &str, reason: &str) -> String
+{
+    format!("warning: skipped '{name}': {reason}\n")
+}
 
 impl Candidate
 {
+    /// How to declare it, or why it is not declared.
+    pub fn declarable(self) -> Result<Declarable, String>
+    {
+        match self
+        {
+            Candidate::Declarable(declarable) => Ok(declarable),
+            Candidate::Tracked =>
+                Err("the root repo tracks files under it".to_owned()),
+            Candidate::Undeclarable(reason) => Err(reason)
+        }
+    }
+
     /// Assesses the undeclared repo `name` against `membership`. Its name
     /// and path are both its directory name, and its URL its `origin`
     /// without any credentials, if it has one.
@@ -58,17 +81,29 @@ impl Candidate
             )));
         }
 
-        // Take its origin URL, if it has a non-empty one
+        // Take its origin URL, if it has a usable one
         let url = git
             .origin_url(&root.join(name))?
             .and_then(|url| RepoUrl::parse(url).ok())
             .map(RepoUrl::without_credentials);
 
-        Ok(Candidate::Declarable(Declaration {
-            name: name.to_owned(),
-            path,
-            url
-        }))
+        // Leave out one that would mean another place in the manifest
+        let (relative, url) = match url
+        {
+            Some(url) if url.is_relative_path() => (Some(url), None),
+            url => (None, url)
+        };
+        let warning = relative.map(|url| {
+            format!(
+                "warning: '{name}' has a relative origin, '{}', which .gitvmr \
+                 would resolve against the root repo's; add its URL to \
+                 .gitvmr by hand\n",
+                url.as_str()
+            )
+        });
+
+        let declaration = Declaration { name: name.to_owned(), path, url };
+        Ok(Candidate::Declarable(Declarable { declaration, warning }))
     }
 }
 

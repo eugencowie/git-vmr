@@ -7,7 +7,9 @@ use crate::git::{
     failure_message, main_path, skip_message, succeeded
 };
 use crate::render::{self, Rendered};
-use crate::vmr::{Declaration, Membership, Place, Repo, RootUrl, Vmr};
+use crate::vmr::{
+    Declaration, Membership, Place, Repo, RootUrl, Vmr, is_dir_sep
+};
 use anyhow::{Result, anyhow, bail};
 use path_clean::PathClean;
 use rayon::prelude::*;
@@ -252,10 +254,9 @@ pub struct CloneArgs
 /// `.bundle` suffix.
 fn guess_directory(repository: &str) -> Option<String>
 {
-    // Git's character classes: C's isspace, and native dir separators
+    // C's isspace, which git goes by
     let is_space =
         |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
-    let is_dir_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
 
     // Skip scheme, then authentication data up to the last `@` in the host
     let mut url =
@@ -445,7 +446,7 @@ mod tests
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    const ORIGIN: [&str; 3] = ["config", "--get", "remote.origin.url"];
+    const ORIGIN: [&str; 3] = ["config", "--get-all", "remote.origin.url"];
 
     fn clone_args(
         repository: Option<&str>,

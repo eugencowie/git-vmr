@@ -55,6 +55,13 @@ impl RepoUrl
         }
     }
 
+    /// Whether the URL is a relative path, which git resolves against the repo
+    /// it is configured in.
+    pub fn is_relative_path(&self) -> bool
+    {
+        is_relative_path(&self.0)
+    }
+
     /// Whether the URL is relative to the root repo's, as a URL starting
     /// with `./` or `../` is.
     fn is_relative(&self) -> bool
@@ -130,7 +137,7 @@ impl RootUrl
 
         // Start a relative root URL with `./`, so climbing out of it stays
         // relative
-        let root_is_relative = is_local(root_url) && !is_absolute(root_url);
+        let root_is_relative = is_relative_path(root_url);
         let mut base = if root_is_relative && !starts_relative(root_url)
         {
             format!("./{root_url}")
@@ -236,9 +243,11 @@ fn is_local(url: &str) -> bool
     }
 }
 
-fn is_absolute(path: &str) -> bool
+/// Whether `url` is a local path that is not absolute.
+fn is_relative_path(url: &str) -> bool
 {
-    path.starts_with(is_dir_sep) || has_drive_prefix(path)
+    let is_absolute = url.starts_with(is_dir_sep) || has_drive_prefix(url);
+    is_local(url) && !is_absolute
 }
 
 /// Whether `path` starts with a Windows drive letter, as in `C:`.
@@ -251,7 +260,7 @@ fn has_drive_prefix(path: &str) -> bool
 }
 
 /// Git's native directory separators.
-fn is_dir_sep(c: char) -> bool
+pub fn is_dir_sep(c: char) -> bool
 {
     c == '/' || (cfg!(windows) && c == '\\')
 }

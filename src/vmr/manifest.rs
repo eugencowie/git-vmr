@@ -139,7 +139,9 @@ fn line_of(text: &str, offset: usize) -> usize
 /// hand-edited, committed file survive.
 pub struct ManifestEditor
 {
-    document: DocumentMut
+    document: DocumentMut,
+    /// Whether lines end in CRLF, which `document` holds as LF.
+    crlf: bool
 }
 
 impl ManifestEditor
@@ -147,36 +149,45 @@ impl ManifestEditor
     /// An empty manifest.
     pub fn new() -> Self
     {
-        ManifestEditor::with_repo_table(DocumentMut::new())
+        ManifestEditor::with_repo_table(DocumentMut::new(), false)
     }
 
     /// The manifest `text`, which must be valid TOML.
     pub fn parse(text: &str) -> Result<Self>
     {
-        Ok(ManifestEditor::with_repo_table(text.parse()?))
+        // Take the line endings from the first line
+        let crlf = text
+            .split_inclusive('\n')
+            .next()
+            .is_some_and(|line| line.ends_with("\r\n"));
+        let text = if crlf { &text.replace("\r\n", "\n") } else { text };
+
+        Ok(ManifestEditor::with_repo_table(text.parse()?, crlf))
     }
 
     /// Makes `repo` a table to add `[repo.<name>]` tables under, whether
     /// `document` lacks it or spells it inline or with dotted keys.
-    fn with_repo_table(mut document: DocumentMut) -> Self
+    fn with_repo_table(mut document: DocumentMut, crlf: bool) -> Self
     {
         // Convert it to a table
-        let repos = document.entry("repo").or_insert_with(toml_edit::table);
+        let repos = document.entry("repo").or_insert(Item::None);
+        let has_header =
+            repos.as_table().is_some_and(|repos| !repos.is_dotted());
         if !repos.is_table()
         {
             let converted = mem::take(repos).into_table().unwrap_or_default();
             *repos = Item::Table(converted);
         }
 
-        // Write no `[repo]` header unless it holds something itself, so an
-        // empty manifest is an empty file
-        if let Some(repos) = repos.as_table_mut()
+        // Write no `[repo]` header that was not there, unless it holds
+        // something itself, so an empty manifest is an empty file
+        if !has_header && let Some(repos) = repos.as_table_mut()
         {
             repos.set_implicit(true);
             repos.set_dotted(false);
         }
 
-        ManifestEditor { document }
+        ManifestEditor { document, crlf }
     }
 
     /// Adds a `[repo.<name>]` table declaring a child repo, before the first
@@ -193,23 +204,26 @@ impl ManifestEditor
             table.insert("url", value(url.as_str()));
         }
 
-        // Find the tables in file order, and the one to go before
-        let mut order = self
-            .repos()
-            .iter()
-            .filter_map(|(name, item)| {
-                Some((item.as_table()?.position()?, name.to_owned()))
-            })
-            .collect::<Vec<_>>();
-        order.sort();
+        // Find the one to go before
+        let order = self.tables();
         let next = order.iter().position(|(_, name)| *name > declaration.name);
 
         // Separate it from the table before it with a blank line. The first
-        // table takes over the comment heading the file
+        // table takes over the comment heading the file, which is all there is
+        // of a file that declares nothing
         let prefix = match next
         {
             Some(0) => self.take_heading(&order[0].1),
-            _ if self.is_empty() => String::new(),
+            _ if self.is_empty() =>
+            {
+                let heading = self.trailing();
+                self.document.set_trailing("");
+                match heading.trim_end_matches('\n')
+                {
+                    "" => String::new(),
+                    heading => format!("{heading}\n\n")
+                }
+            }
             _ => "\n".to_owned()
         };
         table.decor_mut().set_prefix(prefix);
@@ -228,41 +242,110 @@ impl ManifestEditor
         self.repos().insert(&declaration.name, Item::Table(table));
     }
 
+    /// Removes the table declaring the child repo at `path`.
+    pub fn undeclare(&mut self, path: &str)
+    {
+        // Find it
+        let name = self.repos().iter().find_map(|(name, declaration)| {
+            let declared = declaration.get("path").and_then(Item::as_str);
+            (declared == Some(path)).then(|| name.to_owned())
+        });
+        let Some(name) = name
+        else
+        {
+            return;
+        };
+
+        // Hand the comment heading the file to the next table, or leave it
+        // to the end of the file
+        let order = self.tables();
+        if order.first().is_some_and(|(_, first)| *first == name)
+        {
+            let heading = self.take_heading(&name);
+            match order.get(1)
+            {
+                Some((_, next)) =>
+                {
+                    let prefix = self.prefix(next);
+                    let own = prefix.trim_start_matches('\n');
+                    self.set_prefix(next, format!("{heading}{own}"));
+                }
+                None =>
+                {
+                    let text = format!("{heading}{}", self.trailing());
+                    let text = match text.trim_end_matches('\n')
+                    {
+                        "" => String::new(),
+                        text => format!("{text}\n")
+                    };
+                    self.document.set_trailing(text);
+                }
+            }
+        }
+
+        // Remove it
+        self.repos().remove(&name);
+    }
+
     /// Takes the comment that heads the file from its first table, `name`:
     /// everything up to the last blank line before it. A comment directly
     /// above the table describes that table, so it stays.
     fn take_heading(&mut self, name: &str) -> String
     {
         // Split the text before the table
-        let Some(table) =
-            self.repos().get_mut(name).and_then(Item::as_table_mut)
-        else
+        let prefix = self.prefix(name);
+        let after_blank = match prefix.rfind("\n\n")
         {
-            return String::new();
+            Some(blank) => blank + 2,
+            None => usize::from(prefix.starts_with('\n'))
         };
-        let prefix = table
-            .decor()
-            .prefix()
-            .and_then(|prefix| prefix.as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let (heading, own) = match prefix.rfind("\n\n")
-        {
-            Some(blank) => prefix.split_at(blank + 2),
-            None => ("", prefix.as_str())
-        };
+        let (heading, own) = prefix.split_at(after_blank);
 
         // Leave a blank line and the table's own comment
-        table.decor_mut().set_prefix(format!("\n{own}"));
+        self.set_prefix(name, format!("\n{own}"));
         heading.to_owned()
     }
 
-    /// Removes the table declaring the child repo at `path`.
-    pub fn undeclare(&mut self, path: &str)
+    /// The comments that end the file.
+    fn trailing(&self) -> String
     {
-        self.repos().retain(|_, declaration| {
-            declaration.get("path").and_then(Item::as_str) != Some(path)
-        });
+        self.document.trailing().as_str().unwrap_or_default().to_owned()
+    }
+
+    /// The names of the child repos declared by a table of their own, and the
+    /// positions of those tables, in file order.
+    fn tables(&mut self) -> Vec<(isize, String)>
+    {
+        let mut tables = self
+            .repos()
+            .iter()
+            .filter_map(|(name, item)| {
+                Some((item.as_table()?.position()?, name.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        tables.sort();
+        tables
+    }
+
+    /// The text between the table `name` and what precedes it.
+    fn prefix(&mut self, name: &str) -> String
+    {
+        self.repos()
+            .get(name)
+            .and_then(Item::as_table)
+            .and_then(|table| table.decor().prefix()?.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Sets the text between the table `name` and what precedes it.
+    fn set_prefix(&mut self, name: &str, prefix: String)
+    {
+        if let Some(table) =
+            self.repos().get_mut(name).and_then(Item::as_table_mut)
+        {
+            table.decor_mut().set_prefix(prefix);
+        }
     }
 
     fn repos(&mut self) -> &mut Table
@@ -312,9 +395,9 @@ impl fmt::Display for ManifestEditor
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
     {
-        // Undeclaring the first child repo leaves the blank line that
-        // separated the second
-        f.write_str(self.document.to_string().trim_start_matches('\n'))
+        // Put back the line endings the file had
+        let text = self.document.to_string();
+        f.write_str(&if self.crlf { text.replace('\n', "\r\n") } else { text })
     }
 }
 
@@ -612,6 +695,109 @@ mod tests
              [repo.docs]\npath = \"docs\"\n\n\
              # The site\n[repo.web]\npath = \"web\"\n\n\
              [repo.zed]\npath = \"zed\"\n"
+        );
+    }
+
+    #[test]
+    fn editor_keeps_the_heading_comment_and_repo_header()
+    {
+        let api = "[repo.api]\npath = \"api\"\n";
+        let web = "[repo.web]\npath = \"web\"\n";
+        for (before, undeclared, after) in [
+            // The heading goes to the next table, or stays alone
+            (
+                format!("# Ours\n\n# The API\n{api}\n# Site\n{web}"),
+                vec!["api"],
+                format!("# Ours\n\n# Site\n{web}")
+            ),
+            (
+                format!("# Ours\n\n{api}\n{web}# End\n"),
+                vec!["api", "web"],
+                "# Ours\n\n# End\n".to_owned()
+            ),
+            (format!("# Ours\n\n{api}"), vec!["api"], "# Ours\n".to_owned()),
+            // A header the user wrote stays
+            (
+                format!("# Ours\n[repo]\n\n{api}\n{web}"),
+                vec!["api"],
+                format!("# Ours\n[repo]\n\n{web}")
+            ),
+            (format!("[repo]\n\n{api}"), vec!["api"], "[repo]\n".to_owned())
+        ]
+        {
+            // Arrange
+            let mut editor = ManifestEditor::parse(&before).unwrap();
+
+            // Act
+            for path in undeclared
+            {
+                editor.undeclare(path);
+            }
+
+            // Assert
+            assert_eq!(editor.to_string(), after, "{before}");
+        }
+    }
+
+    #[test]
+    fn editor_declares_below_a_repo_header()
+    {
+        // Arrange
+        let mut editor = ManifestEditor::parse(
+            "# Ours\n[repo]\n\n[repo.web]\npath = \"web\"\n"
+        )
+        .unwrap();
+
+        // Act
+        editor.declare(&declaration("api", "api", "../api.git"));
+
+        // Assert
+        assert_eq!(
+            editor.to_string(),
+            "# Ours\n[repo]\n\n[repo.api]\npath = \"api\"\n\
+             url = \"../api.git\"\n\n[repo.web]\npath = \"web\"\n"
+        );
+    }
+
+    #[test]
+    fn editor_declares_the_first_repo_below_the_heading_comment()
+    {
+        for heading in ["# Ours", "# Ours\n", "# Ours\n\n"]
+        {
+            // Arrange
+            let mut editor = ManifestEditor::parse(heading).unwrap();
+
+            // Act
+            editor.declare(&Declaration {
+                url: None,
+                ..declaration("api", "api", "unused")
+            });
+
+            // Assert
+            assert_eq!(
+                editor.to_string(),
+                "# Ours\n\n[repo.api]\npath = \"api\"\n"
+            );
+        }
+    }
+
+    #[test]
+    fn editor_keeps_crlf_line_endings()
+    {
+        // Arrange
+        let mut editor = ManifestEditor::parse(
+            "# Ours\r\n\r\n[repo.api]\r\npath = 'api'\r\n"
+        )
+        .unwrap();
+
+        // Act
+        editor.declare(&declaration("web", "web", "../web.git"));
+
+        // Assert
+        assert_eq!(
+            editor.to_string(),
+            "# Ours\r\n\r\n[repo.api]\r\npath = 'api'\r\n\r\n\
+             [repo.web]\r\npath = \"web\"\r\nurl = \"../web.git\"\r\n"
         );
     }
 

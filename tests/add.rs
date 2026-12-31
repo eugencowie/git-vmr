@@ -450,7 +450,7 @@ fn add_declares_an_undeclared_repo_and_stages_its_changes()
     fs::write(tmp.path().join(".gitignore"), "/backend/\n*.log")
         .expect("failed to write .gitignore");
     init_repo(&tmp.path().join("backend"));
-    undeclared_repo(tmp.path(), "scratch", Some("../scratch.git"));
+    undeclared_repo(tmp.path(), "scratch", Some("https://host/scratch.git"));
 
     // Act
     git_vmr()
@@ -466,7 +466,7 @@ fn add_declares_an_undeclared_repo_and_stages_its_changes()
         read(&tmp.path().join(".gitvmr")),
         format!(
             "{kept}\n[repo.scratch]\npath = \"scratch\"\nurl = \
-             \"../scratch.git\"\n"
+             \"https://host/scratch.git\"\n"
         )
     );
     assert_eq!(
@@ -519,7 +519,7 @@ fn add_all_leaves_undeclared_repos_undeclared()
         undeclared_repo(tmp.path(), "local", None);
         commit_file(&tmp.path().join("local"), "README.md");
         undeclared_repo(tmp.path(), "api", None);
-        undeclared_repo(tmp.path(), "web", Some("../web.git"));
+        undeclared_repo(tmp.path(), "web", Some("https://host/web.git"));
         fs::write(tmp.path().join("README.md"), "root\n")
             .expect("failed to write file");
 
@@ -810,6 +810,64 @@ fn add_keeps_ignore_files_that_are_not_utf_8()
 }
 
 #[test]
+fn add_of_a_pattern_leaves_the_undeclared_repos_it_matches_undeclared()
+{
+    // Arrange
+    let tmp = empty_vmr();
+    for name in ["new", "web"]
+    {
+        undeclared_repo(tmp.path(), name, None);
+        commit_file(&tmp.path().join(name), "README.md");
+    }
+    for file in ["README.md", "notes.txt"]
+    {
+        fs::write(tmp.path().join(file), "root\n")
+            .expect("failed to write file");
+    }
+
+    // Act + Assert: a pattern that matches one repo
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "n*"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("skipped 'new': not declared"));
+    assert_eq!(staged_names(tmp.path()), "notes.txt");
+
+    // Act + Assert: a pattern that matches none
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "*.md"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+    assert_eq!(staged_names(tmp.path()), "README.md\nnotes.txt");
+}
+
+#[test]
+fn add_of_a_pattern_by_force_never_embeds_a_child_repo()
+{
+    // Arrange
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["backend"]);
+    init_repo(&tmp.path().join("backend"));
+    commit_file(&tmp.path().join("backend"), "README.md");
+    fs::write(tmp.path().join("notes.txt"), "root\n")
+        .expect("failed to write file");
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "--force", "*"])
+        .assert()
+        .success();
+
+    // Assert
+    assert_eq!(staged_names(tmp.path()), "notes.txt");
+}
+
+#[test]
 fn add_all_passes_over_an_ignored_repo_whatever_its_name()
 {
     // Arrange: git quotes a name like this one in its output
@@ -848,4 +906,56 @@ fn add_ignores_a_repo_named_like_a_pattern()
         git_output(tmp.path(), ["status", "--porcelain", "--", "lib*"]),
         ""
     );
+}
+
+#[test]
+fn add_omits_an_origin_that_means_another_place_in_the_manifest()
+{
+    // Arrange
+    let tmp = empty_vmr();
+    undeclared_repo(tmp.path(), "scratch", Some("../../scratch.git"));
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "scratch"])
+        .assert()
+        .success()
+        .stdout("Declared 'scratch' without a URL\n")
+        .stderr(
+            "warning: 'scratch' has a relative origin, '../../scratch.git', \
+             which .gitvmr would resolve against the root repo's; add its URL \
+             to .gitvmr by hand\n"
+        );
+
+    // Assert
+    assert_eq!(
+        read(&tmp.path().join(".gitvmr")),
+        "[repo.scratch]\npath = \"scratch\"\n"
+    );
+}
+
+#[test]
+fn add_declares_the_origin_url_git_fetches_from()
+{
+    // Arrange: pushes go to both URLs, fetches come from the first
+    let tmp = empty_vmr();
+    undeclared_repo(tmp.path(), "scratch", Some("https://host/a.git"));
+    git(&tmp.path().join("scratch"), [
+        "remote",
+        "set-url",
+        "--add",
+        "origin",
+        "https://host/b.git"
+    ]);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "scratch"])
+        .assert()
+        .success();
+
+    // Assert
+    assert!(read(&tmp.path().join(".gitvmr")).contains("https://host/a.git"));
 }
