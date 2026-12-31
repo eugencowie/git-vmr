@@ -221,7 +221,10 @@ fn clone_keeps_a_partial_vmr_that_clone_without_a_repository_completes()
         .assert()
         .failure()
         .stdout("Cloned (backend)\n")
-        .stderr(predicate::str::contains("does not exist (api)\n"));
+        .stderr(
+            predicate::str::is_match(r"\nfatal: .*api' does not .* \(api\)\n$")
+                .expect("invalid regex")
+        );
     assert!(copy.join("backend/README.md").is_file());
     assert!(!copy.join("api").exists());
 

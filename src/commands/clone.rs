@@ -1,5 +1,7 @@
 use crate::cli::{CliContext, SilentError};
-use crate::git::report::{FailureReport, SuccessReport, command_result};
+use crate::git::report::{
+    FailureReport, Streams, SuccessReport, command_result
+};
 use crate::git::{Git, GitCommandResult, failure_message};
 use crate::render::{self, Rendered};
 use crate::vmr::{Declaration, Layout, Membership, Repo, Vmr};
@@ -219,15 +221,17 @@ impl Git
                 return Ok(failure_message(&repo.path, format!("{error:#}"))),
         };
 
-        // Run git clone in the VMR root, capturing its output
-        let output = self.output(root, ["clone", url.as_str(), &repo.path])?;
+        // Run git clone in the VMR root, capturing its output. Quiet drops
+        // the "Cloning into" line, leaving the cause of a failure first
+        let output =
+            self.output(root, ["clone", "--quiet", url.as_str(), &repo.path])?;
 
         // Report outcome
         command_result(
             &repo,
             &output,
             SuccessReport::fixed("Cloned".to_owned()),
-            FailureReport::last_stderr_line("git clone failed")
+            FailureReport::line(Streams::StderrThenStdout, "git clone failed")
         )
     }
 }
@@ -333,13 +337,23 @@ mod tests
                 )
                 .on(ORIGIN, 0, "https://host/org/vmr.git\n", "")
                 .on(
-                    ["clone", "https://host/org/backend.git", "backend"],
+                    [
+                        "clone",
+                        "--quiet",
+                        "https://host/org/backend.git",
+                        "backend"
+                    ],
                     0,
                     "",
                     ""
                 )
                 .on(
-                    ["clone", "https://host/org/frontend.git", "frontend"],
+                    [
+                        "clone",
+                        "--quiet",
+                        "https://host/org/frontend.git",
+                        "frontend"
+                    ],
                     0,
                     "",
                     ""
@@ -366,11 +380,13 @@ mod tests
         assert_eq!(child_clones(&fake, &root), [
             invocation(&root, &[
                 "clone",
+                "--quiet",
                 "https://host/org/backend.git",
                 "backend"
             ]),
             invocation(&root, &[
                 "clone",
+                "--quiet",
                 "https://host/org/frontend.git",
                 "frontend"
             ])
@@ -445,12 +461,25 @@ mod tests
             ScriptedFake::new()
                 .on_interactive(["clone", "https://host/vmr.git", "copy"], 0)
                 .on(ORIGIN, 0, "https://host/vmr.git\n", "")
-                .on(["clone", "https://host/backend.git", "backend"], 0, "", "")
                 .on(
-                    ["clone", "https://host/frontend.git", "frontend"],
+                    ["clone", "--quiet", "https://host/backend.git", "backend"],
+                    0,
+                    "",
+                    ""
+                )
+                .on(
+                    [
+                        "clone",
+                        "--quiet",
+                        "https://host/frontend.git",
+                        "frontend"
+                    ],
                     128,
                     "",
-                    "Cloning into 'frontend'...\nfatal: repository not found\n"
+                    "ERROR: Repository not found.\n\
+                     fatal: Could not read from remote repository.\n\n\
+                     Please make sure you have the correct access rights\n\
+                     and the repository exists.\n"
                 )
         );
         let git = Git::with(Arc::clone(&fake));
@@ -467,7 +496,7 @@ mod tests
         assert_eq!(failed.rendered.stdout, "Cloned \x1b[90m(backend)\x1b[0m\n");
         assert_eq!(
             failed.message,
-            "fatal: repository not found \x1b[90m(frontend)\x1b[0m"
+            "ERROR: Repository not found. \x1b[90m(frontend)\x1b[0m"
         );
     }
 
@@ -505,7 +534,7 @@ mod tests
         fs::create_dir_all(tmp.path().join("backend/.git")).unwrap();
         let fake = Arc::new(
             ScriptedFake::new().on(ORIGIN, 0, "/srv/git/vmr\n", "").on(
-                ["clone", "/srv/git/api.git", "api"],
+                ["clone", "--quiet", "/srv/git/api.git", "api"],
                 0,
                 "",
                 ""
@@ -523,7 +552,7 @@ mod tests
         // Assert
         assert_eq!(child_clones(&fake, tmp.path()), [invocation(
             tmp.path(),
-            &["clone", "/srv/git/api.git", "api"]
+            &["clone", "--quiet", "/srv/git/api.git", "api"]
         )]);
         assert_eq!(rendered.stdout, "Cloned \x1b[90m(api)\x1b[0m\n");
     }
