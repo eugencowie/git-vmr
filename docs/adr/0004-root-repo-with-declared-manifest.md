@@ -13,10 +13,12 @@ A VMR was a plain directory outside Git whose child repos were discovered by sca
 We revisited submodules once clone was built, hoping to replace our own code with `git submodule`, and tested two variants that avoid pinning against git 2.56.1:
 
 - **`.gitmodules` without committed gitlinks** does not work. `git submodule init`, `update`, `status`, and `foreach`, and `git clone --recurse-submodules`, take their submodules from the index rather than from `.gitmodules`, so they succeed without doing anything. A gitlink left staged but uncommitted goes into the next plain `git commit`.
-- **A gitlink committed once, with `ignore = all`,** avoids status noise and conflicts, but:
-  - a plain recursive clone checks out the stale pin on a detached HEAD, and fails once that commit is gone from the remote;
-  - `git submodule update` takes a child repo off its branch;
-  - each worktree gets its own clone of the child repo, so worktrees share no branches; `git worktree move` refuses, and `git worktree remove` needs `--force`, which deletes unpushed commits;
-  - a repo without commits cannot be added, and one without a URL fails a recursive clone.
+- **A gitlink committed once, with `ignore = all`,** works if git-vmr avoids git's submodule commands. `git submodule update` and a plain recursive clone check out the stale pin on a detached HEAD, and fail once that commit is gone from the remote. `git submodule add` needs a URL and a commit. A worktree gets its own clone of each submodule, sharing no branches, and git refuses to move it. A prototype did all of this itself instead, and passed the integration tests that did not depend on the file format or fixtures, apart from the problems below.
 
-The code it would replace is small: relative URL resolution and a parallel `git clone`. Revisit this if a VMR must be cloneable without git-vmr, or if a root repo commit must reproduce the exact state of every child repo.
+We rejected the second variant after prototyping it, because git then treats child repos as its own:
+
+- **Ordinary git commands in the root repo can move or delete child repos.** `git rm -r .` deletes their directories, untracked files included, and `git reset --hard` with `submodule.recurse` set checks out the stale pin. git-vmr can guard its own commands, but not what IDEs, scripts, and coding agents run. Ignored directories are left alone by all of these.
+- **It conflicts more.** Two branches that add the same repo at different commits conflict on the pin, and git appends to `.gitmodules`, so branches that add different repos conflict too. Avoiding both takes a dummy pin, which breaks the links hosting sites show, and our own `.gitmodules` editor.
+- **It saves little.** The prototype had about 670 fewer lines of production code out of 10,000, before fixing these problems. Routing, membership, cloning, and worktrees stay, and moving and removing worktrees needs our own safety checks.
+
+What we give up is a familiar format, child repos that hosting sites recognize, and not having to manage ignore files. Used only through git-vmr, submodules would be a workable design, so this rests mostly on the first point. Revisit it if a VMR must be cloneable without git-vmr, or if a root repo commit must reproduce the exact state of every child repo.
