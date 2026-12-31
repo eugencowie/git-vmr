@@ -68,7 +68,8 @@ fn run_with(
         let _ = writeln!(stderr, "warning: {warning}");
     }
 
-    // Run command
+    // Run command, which opens the workspace and reports its load warnings
+    // if it needs one
     let start = Instant::now();
     let result = command.run(&context, stderr);
     let result = render::emit(result);
@@ -129,7 +130,7 @@ mod tests
     fn root_only_vmr(dir: &Path, declared: &[&str])
     {
         Git::subprocess().stdout(dir, ["init", "--quiet"]).unwrap();
-        root_repo(dir, declared, declared);
+        root_repo(dir, declared);
     }
 
     /// Run a status command through the pipeline, capturing what reached
@@ -161,7 +162,7 @@ mod tests
     #[test]
     fn failing_command_records_failure_and_keeps_its_exit()
     {
-        // Arrange: no VMR marker, so status fails before any git spawn
+        // Arrange: not a VMR, so status fails before any git spawn
         let tmp = tempfile::tempdir().unwrap();
         let event = RefCell::new(None);
         let mut stderr = Vec::new();

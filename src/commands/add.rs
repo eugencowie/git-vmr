@@ -119,7 +119,7 @@ impl DeclarePlan
         {
             match workspace.classify(path)?
             {
-                Classification::Undeclared { name, .. } =>
+                Classification::Undeclared(name) =>
                 {
                     named.insert(name.to_owned());
                 }

@@ -82,11 +82,13 @@ fn merge_clean_branch_across_multiple_child_repositories()
 #[test]
 fn merge_skips_non_git_children_and_empty_vmr_merges_root()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
     create_mergeable_branch(tmp.path(), "feature/auth");
 
+    // Act
     git_vmr()
         .current_dir(tmp.path())
         .args(["merge", "feature/auth"])
@@ -97,13 +99,17 @@ fn merge_skips_non_git_children_and_empty_vmr_merges_root()
                 .and(predicate::str::contains("(.)").not())
         )
         .stderr(predicate::str::is_empty());
+
+    // Assert
     assert!(branch_contains_head(tmp.path(), "feature/auth"));
 
+    // Arrange
     let backend = tmp.path().join("backend");
     setup_repo_with_initial_commit(&backend);
     create_mergeable_branch(&backend, "feature/auth");
-
     declare(tmp.path(), &["backend"]);
+
+    // Act
     git_vmr()
         .current_dir(tmp.path())
         .args(["merge", "feature/auth"])
@@ -117,6 +123,7 @@ fn merge_skips_non_git_children_and_empty_vmr_merges_root()
         )
         .stderr(predicate::str::is_empty());
 
+    // Assert
     assert!(branch_contains_head(&backend, "feature/auth"));
 }
 

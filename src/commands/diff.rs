@@ -39,7 +39,7 @@ pub fn run(
         }
     };
 
-    // Diff each owning child repo, gathering its output and its outcome
+    // Diff each owning member repo, gathering its output and its outcome
     let diffs = workspace.map_routed(scope, |git, repo, repo_paths| {
         git.diff(repo, repo_paths, args.staged, color)
     })?;

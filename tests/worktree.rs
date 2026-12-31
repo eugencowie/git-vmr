@@ -591,6 +591,7 @@ fn worktree_add_explicit_checked_out_branch_fails_without_creating_inferred_bran
 #[test]
 fn worktree_add_leaves_child_repos_alone_when_the_root_repo_fails()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
@@ -602,6 +603,7 @@ fn worktree_add_leaves_child_repos_alone_when_the_root_repo_fails()
     commit_file(&backend, "README.md");
     commit_file(&frontend, "README.md");
 
+    // Act
     git_vmr()
         .current_dir(&vmr)
         .args(["worktree", "add", "../wt", "new"])
@@ -610,6 +612,7 @@ fn worktree_add_leaves_child_repos_alone_when_the_root_repo_fails()
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("fatal: invalid reference: new (.)"));
 
+    // Assert
     assert!(!tmp.path().join("wt").exists());
     assert!(!branch_exists(&backend, "wt"));
     assert!(!branch_exists(&frontend, "wt"));
@@ -657,6 +660,7 @@ fn worktree_add_best_effort_keeps_successful_child_worktrees()
 #[test]
 fn worktree_add_makes_a_vmr_root_that_commands_find_from_a_child_worktree()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
@@ -665,12 +669,14 @@ fn worktree_add_makes_a_vmr_root_that_commands_find_from_a_child_worktree()
     init_repo(&backend);
     commit_file(&backend, "README.md");
 
+    // Act
     git_vmr()
         .current_dir(&vmr)
         .args(["worktree", "add", "../wt"])
         .assert()
         .success();
 
+    // Assert
     assert!(tmp.path().join("wt/.gitvmr").exists());
     git_vmr()
         .current_dir(tmp.path().join("wt/backend"))
@@ -900,16 +906,19 @@ fn worktree_remove_best_effort_keeps_successful_removals()
 #[test]
 fn worktree_remove_removes_the_worktree_root_directory()
 {
+    // Arrange
     let fixture = TestVmr::with_repos(&["backend", "frontend"]);
     let vmr = fixture.path();
     add_worktrees(vmr);
 
+    // Act
     git_vmr()
         .current_dir(vmr)
         .args(["worktree", "remove", "../wt"])
         .assert()
         .success();
 
+    // Assert
     assert!(!fixture.sibling("wt/.gitvmr").exists());
     assert!(!fixture.sibling("wt").exists());
 }
@@ -1220,18 +1229,21 @@ fn worktree_remove_delete_reports_branch_failures_in_repository_name_order()
 #[test]
 fn worktree_remove_partial_failure_keeps_the_worktree_root()
 {
+    // Arrange
     let fixture = TestVmr::with_repos(&["backend", "frontend"]);
     let vmr = fixture.path();
     add_worktrees(vmr);
     fs::write(fixture.sibling("wt/backend/README.md"), "dirty\n")
         .expect("failed to dirty worktree");
 
+    // Act
     git_vmr()
         .current_dir(vmr)
         .args(["worktree", "remove", "../wt"])
         .assert()
         .failure();
 
+    // Assert
     assert!(fixture.sibling("wt/.gitvmr").exists());
     assert!(fixture.sibling("wt/backend").exists());
     assert!(!fixture.sibling("wt/frontend").exists());
@@ -1439,16 +1451,19 @@ fn worktree_move_moves_nothing_when_a_child_worktree_is_locked()
 #[test]
 fn worktree_move_moves_the_worktree_root_directory()
 {
+    // Arrange
     let fixture = TestVmr::with_repos(&["backend", "frontend"]);
     let vmr = fixture.path();
     add_worktrees(vmr);
 
+    // Act
     git_vmr()
         .current_dir(vmr)
         .args(["worktree", "move", "../wt", "../moved"])
         .assert()
         .success();
 
+    // Assert
     assert!(!fixture.sibling("wt/.gitvmr").exists());
     assert!(!fixture.sibling("wt").exists());
     assert!(fixture.sibling("moved/.gitvmr").exists());

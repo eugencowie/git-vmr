@@ -528,7 +528,7 @@ mod tests
         // Arrange: the root repo as the interactive clone leaves it
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("copy");
-        root_repo(&root, &["backend", "frontend"], &["backend", "frontend"]);
+        root_repo(&root, &["backend", "frontend"]);
         let fake = Arc::new(
             ScriptedFake::new()
                 .on_interactive(
@@ -606,7 +606,7 @@ mod tests
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        root_repo(&tmp.path().join("vmr"), &[], &[]);
+        root_repo(&tmp.path().join("vmr"), &[]);
         let fake =
             Arc::new(ScriptedFake::new().on_interactive(
                 ["clone", "https://host/org/vmr.git", "vmr"],
@@ -693,7 +693,7 @@ mod tests
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("copy");
-        root_repo(&root, &["backend", "frontend"], &["backend", "frontend"]);
+        root_repo(&root, &["backend", "frontend"]);
         let fake = Arc::new(
             ScriptedFake::new()
                 .on_interactive(["clone", "https://host/vmr.git", "copy"], 0)
@@ -749,7 +749,7 @@ mod tests
     {
         // Arrange: `backend` declares a relative URL, the root has no origin
         let tmp = tempfile::tempdir().unwrap();
-        root_repo(tmp.path(), &["backend"], &["backend"]);
+        root_repo(tmp.path(), &["backend"]);
         let fake = Arc::new(ScriptedFake::new().on(ORIGIN, 1, "", ""));
         let git = Git::with(Arc::clone(&fake));
 
@@ -774,7 +774,7 @@ mod tests
     {
         // Arrange: `backend` is cloned, `api` is not
         let tmp = tempfile::tempdir().unwrap();
-        root_repo(tmp.path(), &["api", "backend"], &["api", "backend"]);
+        root_repo(tmp.path(), &["api", "backend"]);
         fs::create_dir_all(tmp.path().join("backend/.git")).unwrap();
         let fake = Arc::new(
             ScriptedFake::new().on(ORIGIN, 0, "/srv/git/vmr\n", "").on(
@@ -806,7 +806,7 @@ mod tests
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        root_repo(tmp.path(), &["backend"], &["backend"]);
+        root_repo(tmp.path(), &["backend"]);
         fs::create_dir_all(tmp.path().join("backend/.git")).unwrap();
         let fake = Arc::new(ScriptedFake::new());
         let git = Git::with(Arc::clone(&fake));

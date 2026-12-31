@@ -101,10 +101,12 @@ fn branch_groups_unborn_and_born_branches_together()
 #[test]
 fn branch_skips_non_git_children_and_empty_vmr_lists_root()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .arg("branch")
@@ -113,11 +115,13 @@ fn branch_skips_non_git_children_and_empty_vmr_lists_root()
         .stdout(predicate::str::diff("* master\n"))
         .stderr(predicate::str::is_empty());
 
+    // Arrange
     let backend = tmp.path().join("backend");
     init_repo(&backend);
     commit_file(&backend, "README.md");
-
     declare(tmp.path(), &["backend"]);
+
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .arg("branch")

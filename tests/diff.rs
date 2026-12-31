@@ -123,6 +123,7 @@ fn diff_aggregate_path_expands_to_all_child_repos()
 #[test]
 fn diff_errors_on_a_path_inside_an_undeclared_repo()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &["backend"]);
     let backend = tmp.path().join("backend");
@@ -133,6 +134,7 @@ fn diff_errors_on_a_path_inside_an_undeclared_repo()
     write_commit(&scratch, "notes.md", "old\n", "initial");
     fs::write(scratch.join("notes.md"), "new\n").expect("failed to write file");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .args(["diff", "scratch/notes.md"])

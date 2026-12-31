@@ -282,11 +282,13 @@ fn status_uses_nested_working_dir_for_discovery_and_relative_paths()
 #[test]
 fn status_with_no_child_repos_reports_only_the_root_repo()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs"))
         .expect("failed to create non repo dir");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .arg("status")
@@ -299,6 +301,7 @@ fn status_with_no_child_repos_reports_only_the_root_repo()
 #[test]
 fn status_reports_root_repo_changes_relative_to_the_working_dir()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &["backend"]);
     let repo = tmp.path().join("backend");
@@ -310,6 +313,7 @@ fn status_reports_root_repo_changes_relative_to_the_working_dir()
     fs::write(tmp.path().join("docs/new.md"), "content\n")
         .expect("failed to write file");
 
+    // Act + Assert
     git_vmr()
         .current_dir(&repo)
         .arg("status")

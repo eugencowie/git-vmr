@@ -167,7 +167,7 @@ impl<'a> Router<'a>
                 Ok(vec![(repo.clone(), path)]),
             Classification::ChildRoot(repo) =>
                 Ok(vec![(repo.clone(), PathBuf::from("."))]),
-            Classification::Undeclared { name, .. } => bail!(
+            Classification::Undeclared(name) => bail!(
                 "error: '{name}' is not declared; use 'git vmr add' to declare \
                  it"
             )

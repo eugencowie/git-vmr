@@ -148,10 +148,12 @@ fn fetch_treats_single_positional_argument_as_repository()
 #[test]
 fn fetch_skips_non_git_children_and_empty_vmrs_succeed()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .arg("fetch")
@@ -160,11 +162,13 @@ fn fetch_skips_non_git_children_and_empty_vmrs_succeed()
         .stdout("no remote\n")
         .stderr(predicate::str::is_empty());
 
+    // Arrange
     let source = setup_remote_repo(&tmp.path().join("source"), "README.md");
     let backend = tmp.path().join("backend");
     clone_repo(&source, &backend);
-
     declare(tmp.path(), &["backend"]);
+
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .arg("fetch")

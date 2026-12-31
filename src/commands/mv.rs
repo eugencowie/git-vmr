@@ -56,19 +56,19 @@ struct MoveOutcomes
 /// disk, with the deletion and addition left unstaged.
 fn mv(workspace: &Workspace, args: &MvArgs) -> Result<MoveOutcomes>
 {
-    // Route all operands before moving anything
-    // Refuse to move a child repo itself, which its manifest entry, ignore
-    // line and linked worktrees would all have to follow
+    // Refuse to move a child repo itself, which everything that names its
+    // path would have to follow
     if let Some(child) =
         args.sources.iter().find_map(|source| workspace.child_root(source))
     {
         bail!(
             "error: moving child repo '{child}' is not supported yet\n\
-             hint: edit its path in .gitvmr and .gitignore, then move the \
-             directory"
+             hint: edit its path in .gitvmr, .gitignore and .ignore, then \
+             move the directory"
         );
     }
 
+    // Route all operands before moving anything
     let git = workspace.git();
     let sources = args
         .sources
@@ -82,6 +82,7 @@ fn mv(workspace: &Workspace, args: &MvArgs) -> Result<MoveOutcomes>
         .chain(std::iter::once(destination.0.path.clone()))
         .collect::<Vec<_>>();
 
+    // Let git move a single source within one repo
     if sources.len() == 1 && sources[0].0 == destination.0
     {
         let (repo, source_relative) = &sources[0];
@@ -94,6 +95,7 @@ fn mv(workspace: &Workspace, args: &MvArgs) -> Result<MoveOutcomes>
         });
     }
 
+    // Plan any other move in full, then execute it
     let plan = MovePlan::build(git, sources, destination)?;
     Ok(MoveOutcomes { outcomes: execute_plan(git, plan), scope_repos })
 }
@@ -263,7 +265,7 @@ fn mv_between_repos(git: &Git, entry: MovePlanEntry) -> GitCommandResult
         .absolute_path
         .join(&entry.final_destination_relative);
 
-    // Move the worktree path across child repositories
+    // Move the file or directory from one repo to the other
     if let Err(error) = fs::rename(&source_path, &destination_path)
     {
         return Ok(failure_message(

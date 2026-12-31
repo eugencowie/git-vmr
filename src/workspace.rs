@@ -323,6 +323,7 @@ impl Git
 /// warnings.
 fn snapshot(git: &Git, vmr: &Vmr) -> Result<(Membership, Vec<String>)>
 {
+    // Read the manifest, then what it makes of the repos on disk
     let manifest = vmr.manifest(git)?;
     let membership = Membership::read(vmr.path(), &manifest)?;
     Ok((membership, load_warnings(git, vmr.path(), &manifest)))
@@ -424,7 +425,7 @@ mod tests
         // Arrange: `docs` exists but is not a Git repository
         let tmp = tempfile::tempdir().unwrap();
         let declared = ["api", "backend", "docs"];
-        root_repo(tmp.path(), &declared, &declared);
+        root_repo(tmp.path(), &declared);
         fs::create_dir_all(tmp.path().join("backend/.git")).unwrap();
         fs::create_dir_all(tmp.path().join("docs")).unwrap();
         let git = Git::with(ScriptedFake::new());
@@ -550,9 +551,7 @@ mod tests
     {
         // Arrange
         let tmp = vmr_fixture();
-        root_repo(tmp.path(), &["api", "backend", "frontend"], &[
-            "api", "backend", "frontend"
-        ]);
+        root_repo(tmp.path(), &["api", "backend", "frontend"]);
         let git = Git::with(ScriptedFake::new());
         let workspace = Workspace::open(&git, tmp.path()).unwrap();
 

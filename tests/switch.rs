@@ -153,11 +153,13 @@ fn switch_normalizes_behind_counts_before_grouping_success_output()
 #[test]
 fn switch_skips_non_git_children_and_empty_vmr_switches_root()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
     create_branch(tmp.path(), "feature/auth");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "feature/auth"])
@@ -165,15 +167,17 @@ fn switch_skips_non_git_children_and_empty_vmr_switches_root()
         .success()
         .stdout(predicate::str::diff("Switched to branch 'feature/auth'\n"))
         .stderr(predicate::str::is_empty());
-    git(tmp.path(), ["switch", "master"]);
 
+    // Arrange
+    git(tmp.path(), ["switch", "master"]);
     let backend = tmp.path().join("backend");
     setup_repo_with_initial_commit(&backend);
     create_branch(&backend, "feature/auth");
-
     declare(tmp.path(), &["backend"]);
     git(tmp.path(), ["commit", "--quiet", "--all", "-m", "Declare backend"]);
     git(tmp.path(), ["branch", "--force", "feature/auth"]);
+
+    // Act
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "feature/auth"])
@@ -186,6 +190,7 @@ fn switch_skips_non_git_children_and_empty_vmr_switches_root()
         )
         .stderr(predicate::str::is_empty());
 
+    // Assert
     assert_eq!(current_branch(&backend), "feature/auth");
 }
 
@@ -394,10 +399,12 @@ fn switch_create_short_form_creates_and_switches()
 #[test]
 fn switch_create_skips_non_git_children_and_empty_vmr_creates_in_root()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "--create", "feature/auth"])
@@ -407,13 +414,15 @@ fn switch_create_skips_non_git_children_and_empty_vmr_creates_in_root()
             "Switched to a new branch 'feature/auth'\n"
         ))
         .stderr(predicate::str::is_empty());
+
+    // Arrange
     git(tmp.path(), ["switch", "master"]);
     git(tmp.path(), ["branch", "-D", "feature/auth"]);
-
     let backend = tmp.path().join("backend");
     setup_repo_with_initial_commit(&backend);
-
     declare(tmp.path(), &["backend"]);
+
+    // Act
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "--create", "feature/auth"])
@@ -426,6 +435,7 @@ fn switch_create_skips_non_git_children_and_empty_vmr_creates_in_root()
         )
         .stderr(predicate::str::is_empty());
 
+    // Assert
     assert_eq!(current_branch(&backend), "feature/auth");
 }
 

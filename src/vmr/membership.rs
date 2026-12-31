@@ -41,12 +41,9 @@ pub enum Classification<'a>
     Member(&'a Repo, PathBuf),
     /// A cloned child repo's root directory.
     ChildRoot(&'a Repo),
-    /// Inside a first-level Git repository the manifest does not declare,
-    /// with the path relative to it.
-    Undeclared
-    {
-        name: &'a str, path: PathBuf
-    }
+    /// The first-level Git repository of this name, which the manifest does
+    /// not declare, or anything inside it.
+    Undeclared(&'a str)
 }
 
 /// Where a child repo that one VMR root declares belongs at another.
@@ -353,10 +350,7 @@ impl Membership
         if let Some(name) =
             self.undeclared.iter().find(|undeclared| *undeclared == entry)
         {
-            return Ok(Classification::Undeclared {
-                name,
-                path: dot_if_empty(rest)
-            });
+            return Ok(Classification::Undeclared(name));
         }
 
         // Anything else belongs to the root repo
@@ -394,19 +388,6 @@ impl Membership
 fn declares(declaration: &Declaration, name: &str) -> bool
 {
     declaration.path.as_str() == name
-}
-
-/// `path`, or `.` when it is empty.
-fn dot_if_empty(path: &Path) -> PathBuf
-{
-    if path.as_os_str().is_empty()
-    {
-        PathBuf::from(".")
-    }
-    else
-    {
-        path.to_path_buf()
-    }
 }
 
 #[cfg(test)]
@@ -622,22 +603,18 @@ mod tests
     }
 
     #[test]
-    fn classifies_a_path_inside_an_undeclared_repo_relative_to_it()
+    fn classifies_an_undeclared_repo_and_a_path_inside_it()
     {
         // Arrange
         let membership = membership();
 
-        for (path, repo_path) in
-            [("scratch/notes.md", "notes.md"), ("scratch", ".")]
+        for path in ["scratch/notes.md", "scratch"]
         {
             // Act
             let class = membership.classify(Path::new(path));
 
             // Assert
-            assert_eq!(class.unwrap(), Classification::Undeclared {
-                name: "scratch",
-                path: PathBuf::from(repo_path)
-            });
+            assert_eq!(class.unwrap(), Classification::Undeclared("scratch"));
         }
     }
 

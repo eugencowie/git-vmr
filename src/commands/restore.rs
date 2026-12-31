@@ -9,7 +9,7 @@ pub fn run(
     args: &RestoreArgs
 ) -> Result<Rendered>
 {
-    // The aggregate path restores every child repo, matching `git restore`
+    // The aggregate path restores every member repo, as `git restore .` would
     let scope = Scope::Paths {
         paths: args.paths.to_vec(),
         aggregate: AggregatePolicy::Allow

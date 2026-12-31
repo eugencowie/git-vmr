@@ -170,6 +170,7 @@ fn add_stages_untracked_and_deleted_files()
 #[test]
 fn add_stages_a_root_file_in_the_root_repo()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &["backend"]);
     let backend = tmp.path().join("backend");
@@ -179,6 +180,7 @@ fn add_stages_a_root_file_in_the_root_repo()
     fs::write(tmp.path().join("docs/guide.md"), "guide\n")
         .expect("failed to write root file");
 
+    // Act
     git_vmr()
         .current_dir(tmp.path().join("backend"))
         .args(["add", "../docs/guide.md"])
@@ -187,6 +189,7 @@ fn add_stages_a_root_file_in_the_root_repo()
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::is_empty());
 
+    // Assert
     assert_eq!(staged_names(tmp.path()), "docs/guide.md");
     assert_eq!(staged_names(&backend), "");
 }

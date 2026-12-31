@@ -95,12 +95,14 @@ pub fn run(
 
 fn list(workspace: &Workspace) -> Result<Rendered>
 {
+    // Render the worktree roots, with a suffix for heads that some repos lack
     let roots = WorktreeRoots::find(workspace)?;
     Ok(render(roots.list()?, roots.repo_count()).into())
 }
 
 fn add(workspace: &Workspace, args: &WorktreeAddArgs) -> Result<Rendered>
 {
+    // Materialize a worktree root at the target
     let target = workspace.target(&args.path);
     WorktreeRoots::find(workspace)?.add(
         &target,
@@ -134,6 +136,7 @@ fn remove(workspace: &Workspace, args: &WorktreeRemoveArgs)
 
 fn mv(workspace: &Workspace, args: &WorktreeMoveArgs) -> Result<Rendered>
 {
+    // Move the worktree root
     let source = workspace.target(&args.path);
     let destination = workspace.target(&args.new_path);
     WorktreeRoots::find(workspace)?.move_root(&source, &destination, args.force)

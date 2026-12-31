@@ -6,7 +6,7 @@ use std::path::Path;
 /// it was resolved from.
 const SHORT_HASH_LEN: usize = 8;
 
-/// Where a child repo currently points: a branch, an unborn branch (no
+/// Where a repo currently points: a branch, an unborn branch (no
 /// commits yet), or a detached commit's short hash. Only the worktree record
 /// cannot observe unbornness; it reports a plain branch instead.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]

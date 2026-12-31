@@ -36,16 +36,16 @@ pub(crate) fn cli_context(working_dir: &std::path::Path) -> CliContext
 pub(crate) fn vmr_fixture() -> TempDir
 {
     let tmp = tempfile::tempdir().unwrap();
-    root_repo(tmp.path(), &["backend", "frontend"], &["backend", "frontend"]);
+    root_repo(tmp.path(), &["backend", "frontend"]);
     fs::create_dir_all(tmp.path().join("backend/.git")).unwrap();
     fs::create_dir_all(tmp.path().join("frontend/.git")).unwrap();
     tmp
 }
 
 /// Makes `dir` a root repo, as far as discovery can tell: a `.git`
-/// directory, a manifest declaring `declared` (name = path), and a
-/// `.gitignore` with an anchored line for each of `ignored`.
-pub(crate) fn root_repo(dir: &Path, declared: &[&str], ignored: &[&str])
+/// directory, a manifest declaring `declared` (name = path), and ignore files
+/// with a line for each.
+pub(crate) fn root_repo(dir: &Path, declared: &[&str])
 {
     // Mark as a Git repository
     fs::create_dir_all(dir.join(".git")).unwrap();
@@ -54,7 +54,7 @@ pub(crate) fn root_repo(dir: &Path, declared: &[&str], ignored: &[&str])
     fs::write(dir.join(".gitvmr"), manifest_text(declared)).unwrap();
 
     // Ignore child repos
-    IgnoreFiles::read(dir).unwrap().ignore(ignored).unwrap();
+    IgnoreFiles::read(dir).unwrap().ignore(declared).unwrap();
 }
 
 /// A manifest declaring `declared` (name = path).

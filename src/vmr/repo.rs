@@ -14,8 +14,8 @@ pub struct Repo
 }
 
 /// Which kind of member repo a repo is, and what the manifest says of a child
-/// repo beyond its path. Only diff, foreach, push, and worktrees branch on
-/// it.
+/// repo beyond its path. For the few operations that must tell the two apart:
+/// nearly all code treats member repos alike, and should go on doing so.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RepoKind
 {

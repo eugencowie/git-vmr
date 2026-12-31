@@ -10,7 +10,7 @@ pub fn run(
 ) -> Result<Rendered>
 {
     // Split off the child repos to undeclare
-    let mut undeclared = Vec::<String>::new();
+    let mut to_undeclare = Vec::<String>::new();
     let mut paths = Vec::new();
     for path in &args.paths
     {
@@ -18,9 +18,9 @@ pub fn run(
         {
             Some(child) if args.options.cached =>
             {
-                if !undeclared.iter().any(|path| path == child)
+                if !to_undeclare.iter().any(|path| path == child)
                 {
-                    undeclared.push(child.to_owned());
+                    to_undeclare.push(child.to_owned());
                 }
             }
             Some(child) => bail!(
@@ -50,7 +50,7 @@ pub fn run(
     if let Some(repo) = workspace
         .routed(scope.clone())?
         .into_iter()
-        .find(|repo| undeclared.contains(&repo.path))
+        .find(|repo| to_undeclare.contains(&repo.path))
     {
         bail!(
             "error: cannot undeclare '{0}' and remove paths inside it at once",
@@ -60,14 +60,14 @@ pub fn run(
 
     // Undeclare child repos
     let report =
-        undeclare_report(&workspace, &undeclared, args.options.dry_run);
+        undeclare_report(&workspace, &to_undeclare, args.options.dry_run);
     let workspace = if args.options.dry_run
     {
         workspace
     }
     else
     {
-        workspace.undeclare(&undeclared)?
+        workspace.undeclare(&to_undeclare)?
     };
 
     // Remove routed paths in each owning member repo

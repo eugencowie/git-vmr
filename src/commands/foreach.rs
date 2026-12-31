@@ -1,6 +1,6 @@
 use crate::cli::CliContext;
 use crate::render::{Rendered, fail};
-use crate::workspace::{Repo, RepoKind, Workspace};
+use crate::workspace::{Repo, Workspace};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -147,11 +147,7 @@ fn member_environment<'a>(
 ) -> MemberEnvironment<'a>
 {
     // Name the repo as the manifest does, and the root repo `.`
-    let name = match &repo.kind
-    {
-        RepoKind::Root => ".",
-        RepoKind::Child { name, .. } => name
-    };
+    let name = repo.name().unwrap_or(".");
 
     // Show the repo relative to the working dir
     let mut displaypath =

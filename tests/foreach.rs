@@ -66,10 +66,12 @@ fn foreach_runs_command_across_child_repos_and_skips_non_git_children()
 #[test]
 fn foreach_runs_only_in_the_root_repo_when_no_child_repos_exist()
 {
+    // Arrange
     let tmp = create_vmr(&[]);
     fs::create_dir(tmp.path().join("docs"))
         .expect("failed to create non-git child");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .args(["foreach", "echo ok"])

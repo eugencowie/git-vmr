@@ -130,10 +130,12 @@ fn push_treats_single_positional_argument_as_repository()
 #[test]
 fn push_skips_non_git_children_and_empty_vmrs_succeed()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .arg("push")
@@ -566,6 +568,7 @@ fn wildcard_refspec_is_skipped_as_unclassifiable()
 #[test]
 fn url_repository_argument_pushes_only_the_root_repo_there()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir_all(&vmr).expect("failed to create vmr dir");
@@ -577,6 +580,7 @@ fn url_repository_argument_pushes_only_the_root_repo_there()
     let target = tmp.path().join("remotes").join("target.git");
     init_bare_repo(&target);
 
+    // Act
     git_vmr()
         .current_dir(&vmr)
         .args(["push", &target.display().to_string(), "master"])
@@ -584,6 +588,7 @@ fn url_repository_argument_pushes_only_the_root_repo_there()
         .success()
         .stdout(predicate::str::contains("skipping").not());
 
+    // Assert
     assert_eq!(head(&target, "master"), head(&vmr, "master"));
     assert_eq!(head(&backend_remote, "master"), head(&backend, "master"));
 }

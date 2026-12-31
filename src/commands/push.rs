@@ -40,8 +40,7 @@ fn incomplete_declarations(workspace: &Workspace) -> Result<Vec<String>>
     // Warn about those that have a remote. Failing to check is no reason to
     // lose the push's own report, which has the same failure in it
     let warnings = workspace.map_in(&without_url, |git, repo| {
-        let has_remote =
-            git.skip_without_remote(repo).is_ok_and(|skip| skip.is_none());
+        let has_remote = git.has_remote(&repo.absolute_path).unwrap_or(false);
         Ok(has_remote.then(|| {
             format!(
                 "'{}' has no URL in .gitvmr, so clones of this VMR won't \

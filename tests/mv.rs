@@ -596,7 +596,7 @@ fn mv_refuses_a_child_root_as_source()
             .stdout(predicate::str::is_empty())
             .stderr(
                 "error: moving child repo 'backend' is not supported yet\n\
-                 hint: edit its path in .gitvmr and .gitignore, then move the \
+                 hint: edit its path in .gitvmr, .gitignore and .ignore, then move the \
                  directory\n"
             );
 

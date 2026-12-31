@@ -131,11 +131,21 @@ impl Git
         repo: &Repo
     ) -> Result<Option<RepoOutcome>>
     {
-        let remotes = self.stdout(&repo.absolute_path, ["remote"])?;
-        Ok(remotes
-            .trim_ascii()
-            .is_empty()
-            .then(|| skip_message(&repo.path, "no remote".to_owned())))
+        // Keep a repo that has one
+        if self.has_remote(&repo.absolute_path)?
+        {
+            return Ok(None);
+        }
+
+        // Skip any other, giving the reason
+        Ok(Some(skip_message(&repo.path, "no remote".to_owned())))
+    }
+
+    /// Whether the repo at `path` has a remote configured.
+    pub(crate) fn has_remote(&self, path: &Path) -> Result<bool>
+    {
+        let remotes = self.stdout(path, ["remote"])?;
+        Ok(!remotes.trim_ascii().is_empty())
     }
 
     /// The repo's `origin` URL as configured, if it has one: the first of
