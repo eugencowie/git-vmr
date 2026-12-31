@@ -34,8 +34,8 @@ impl<'a> Workspace<'a>
         let manifest = vmr.manifest()?;
 
         // Snapshot membership and note load warnings
-        let membership = Membership::read(&vmr.path, &manifest)?;
-        let warnings = load_warnings(git, &vmr.path, &manifest, &membership);
+        let membership = Membership::read(vmr.path(), &manifest)?;
+        let warnings = load_warnings(git, vmr.path(), &manifest, &membership);
 
         Ok(Self {
             git,
@@ -55,7 +55,7 @@ impl<'a> Workspace<'a>
     /// The VMR root directory.
     pub fn root(&self) -> &Path
     {
-        &self.vmr.path
+        self.vmr.path()
     }
 
     /// The git module, for commands that sequence their own operations.

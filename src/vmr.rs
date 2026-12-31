@@ -79,10 +79,12 @@ pub fn legacy_worktree_root_error(dir: &Path) -> anyhow::Error
     )
 }
 
+/// A VMR on disk, known by its root. Only finding one there makes a `Vmr`,
+/// so its path always held a VMR root when it was found.
 #[derive(Debug)]
 pub struct Vmr
 {
-    pub path: PathBuf
+    path: PathBuf
 }
 
 impl Vmr
@@ -96,18 +98,9 @@ impl Vmr
         // Search working directory and ancestors
         for dir in working_dir.clean().ancestors()
         {
-            match Layout::of(dir)
+            if let Some(vmr) = Vmr::at(dir)?
             {
-                Layout::Root => return Ok(Vmr { path: dir.to_path_buf() }),
-                Layout::LegacyVmr => bail!(
-                    "fatal: '{}' is a legacy virtual monorepo\n\
-                     hint: run 'git vmr init' there to convert it",
-                    dir.display()
-                ),
-                Layout::LegacyWorktreeRoot =>
-                    return Err(legacy_worktree_root_error(dir)),
-                Layout::NoManifest | Layout::ManifestWithoutGit =>
-                {}
+                return Ok(vmr);
             }
         }
 
@@ -118,6 +111,29 @@ impl Vmr
              hint: if this is a root repo, the checked-out branch may not \
              have a .gitvmr manifest"
         )
+    }
+
+    /// The VMR whose root is exactly `dir`, or `None` when `dir` is not a
+    /// VMR root. Fails for the layouts from before root repos.
+    pub fn at(dir: &Path) -> Result<Option<Vmr>>
+    {
+        match Layout::of(dir)
+        {
+            Layout::Root => Ok(Some(Vmr { path: dir.to_path_buf() })),
+            Layout::LegacyVmr => bail!(
+                "fatal: '{}' is a legacy virtual monorepo\n\
+                 hint: run 'git vmr init' there to convert it",
+                dir.display()
+            ),
+            Layout::LegacyWorktreeRoot => Err(legacy_worktree_root_error(dir)),
+            Layout::NoManifest | Layout::ManifestWithoutGit => Ok(None)
+        }
+    }
+
+    /// The VMR root directory.
+    pub fn path(&self) -> &Path
+    {
+        &self.path
     }
 
     /// Reads and validates the manifest from the working tree.

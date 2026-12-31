@@ -4,7 +4,7 @@ use crate::git::report::{
 };
 use crate::git::{Git, GitCommandResult, failure_message};
 use crate::render::{self, Rendered};
-use crate::vmr::{Declaration, Layout, Membership, Repo, RootUrl, Vmr};
+use crate::vmr::{Declaration, Membership, Repo, RootUrl, Vmr};
 use anyhow::{Result, anyhow, bail};
 use path_clean::PathClean;
 use rayon::prelude::*;
@@ -57,17 +57,18 @@ fn clone_vmr(
 
     // Require a manifest, keeping the clone without one
     let root = context.working_dir.join(&directory).clean();
-    if Layout::of(&root) != Layout::Root
+    let Some(vmr) = Vmr::at(&root)?
+    else
     {
         bail!(
             "fatal: cloned '{}', but it has no .gitvmr manifest\n\
              hint: the root repo's default branch may not have one",
             directory.display()
         );
-    }
+    };
 
     // Clone child repos
-    clone_children(&context.git, &Vmr { path: root })
+    clone_children(&context.git, &vmr)
 }
 
 /// Clones every declared child repo of `vmr` that is not cloned yet, in
@@ -75,7 +76,7 @@ fn clone_vmr(
 fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
 {
     // Find the declared child repos that are not cloned
-    let membership = Membership::read(&vmr.path, &vmr.manifest()?)?;
+    let membership = Membership::read(vmr.path(), &vmr.manifest()?)?;
     let missing = membership.missing();
     if missing.is_empty()
     {
@@ -85,13 +86,13 @@ fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
     // Read the root repo's URL, which relative URLs resolve against
     let root_url = RootUrl::read_for(
         missing.iter().map(|declaration| &declaration.url),
-        || git.origin_url(&vmr.path)
+        || git.origin_url(vmr.path())
     )?;
 
     // Clone them in parallel
     let outcomes = missing
         .par_iter()
-        .map(|declaration| git.clone_child(&vmr.path, declaration, &root_url))
+        .map(|declaration| git.clone_child(vmr.path(), declaration, &root_url))
         .collect();
 
     // Report against every member repo, the new ones included
@@ -441,6 +442,39 @@ mod tests
              hint: the root repo's default branch may not have one"
         );
         assert!(tmp.path().join("copy/.git").exists());
+    }
+
+    #[test]
+    fn clone_of_a_legacy_vmr_keeps_it_and_says_how_to_convert_it()
+    {
+        // Arrange: the cloned repo committed a legacy `.gitvmr` directory
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("copy");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".gitvmr")).unwrap();
+        let git =
+            Git::with(ScriptedFake::new().on_interactive(
+                ["clone", "https://host/org/repo.git", "copy"],
+                0
+            ));
+
+        // Act
+        let err = run(
+            &CliContext::for_tests(tmp.path(), git),
+            &clone_args(Some("https://host/org/repo.git"), Some("copy"))
+        )
+        .unwrap_err();
+
+        // Assert
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "fatal: '{}' is a legacy virtual monorepo\n\
+                 hint: run 'git vmr init' there to convert it",
+                root.display()
+            )
+        );
+        assert!(root.join(".git").exists());
     }
 
     #[test]
