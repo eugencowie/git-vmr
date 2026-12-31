@@ -2,15 +2,18 @@ mod branch;
 mod head;
 pub(crate) mod report;
 mod runner;
+mod worktree;
 
+use crate::vmr::Repo;
 use anyhow::{Result, bail};
 pub use head::Head;
 #[cfg(test)]
 pub(crate) use runner::scripted::{Invocation, ScriptedFake};
-pub use runner::{GitRunner, SubprocessRunner};
+pub use runner::{GitRunner, RunContext, SubprocessRunner};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::ExitStatus;
+pub(crate) use worktree::{ListedWorktree, comparable_path, main_path};
 
 /// The deep git module: every operation is a method, and every invocation
 /// flows through the [`GitRunner`] seam owned here.
@@ -41,12 +44,25 @@ impl Git
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>
     {
+        self.output_with(repo_path, args, RunContext::default())
+    }
+
+    pub(crate) fn output_with<I, S>(
+        &self,
+        repo_path: &Path,
+        args: I,
+        context: RunContext
+    ) -> Result<GitOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>
+    {
         let args = args
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect::<Vec<_>>();
 
-        self.runner.run_captured(repo_path, &args)
+        self.runner.run_captured_with(repo_path, &args, context)
     }
 
     pub(crate) fn stdout<I, S>(
@@ -106,6 +122,56 @@ impl Git
             .collect::<Vec<_>>();
         self.output(repo_path, args)
     }
+
+    /// A skip for `repo` when it has no remote configured, as every
+    /// upgraded VMR's root repo starts out, so remote operations pass over
+    /// it rather than fail.
+    pub(crate) fn skip_without_remote(
+        &self,
+        repo: &Repo
+    ) -> Result<Option<RepoOutcome>>
+    {
+        // Keep a repo that has one
+        if self.has_remote(&repo.absolute_path)?
+        {
+            return Ok(None);
+        }
+
+        // Skip any other, giving the reason
+        Ok(Some(skip_message(&repo.path, "no remote".to_owned())))
+    }
+
+    /// Whether the repo at `path` has a remote configured.
+    pub(crate) fn has_remote(&self, path: &Path) -> Result<bool>
+    {
+        let remotes = self.stdout(path, ["remote"])?;
+        Ok(!remotes.trim_ascii().is_empty())
+    }
+
+    /// The repo's `origin` URL as configured, if it has one: the first of
+    /// several, as git fetches from that one and only pushes to the others.
+    pub(crate) fn origin_url(&self, repo: &Path) -> Result<Option<String>>
+    {
+        // Read the configured URLs
+        let output =
+            self.output(repo, ["config", "--get-all", "remote.origin.url"])?;
+
+        // Exit code 1 means the key is unset
+        match output.status.code()
+        {
+            Some(0) => Ok(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|url| !url.is_empty())
+                .map(str::to_owned)),
+            Some(1) => Ok(None),
+            _ => bail!(
+                "fatal: failed to read the 'origin' remote of '{}': {}",
+                repo.display(),
+                stderr(&output)
+            )
+        }
+    }
 }
 
 pub struct GitOutput
@@ -130,6 +196,12 @@ pub enum RepoOutcome
 }
 
 pub type GitCommandResult = Result<RepoOutcome>;
+
+/// Whether the operation ran and succeeded.
+pub(crate) fn succeeded(result: &GitCommandResult) -> bool
+{
+    matches!(result, Ok(RepoOutcome::Success(_)))
+}
 
 pub(crate) fn git_style_path(path: &Path) -> String
 {
@@ -161,6 +233,12 @@ pub(crate) fn git_path_arg(path: &Path) -> OsString
     {
         path.as_os_str().to_owned()
     }
+}
+
+/// A pathspec that leaves out exactly `path`.
+pub(crate) fn excluding(path: &str) -> OsString
+{
+    OsString::from(format!(":(exclude,literal){path}"))
 }
 
 /// Removes Windows' verbatim prefix, which Git for Windows does not accept,
@@ -209,23 +287,23 @@ pub(crate) fn quiet_success() -> RepoOutcome
     RepoOutcome::Success(None)
 }
 
-pub(crate) fn success_message(repo_name: &str, message: String) -> RepoOutcome
+pub(crate) fn success_message(repo_path: &str, message: String) -> RepoOutcome
 {
     RepoOutcome::Success(Some(RepoMessage {
-        repo: repo_name.to_owned(),
+        repo: repo_path.to_owned(),
         message
     }))
 }
 
-pub(crate) fn failure_message(repo_name: &str, message: String) -> RepoOutcome
+pub(crate) fn failure_message(repo_path: &str, message: String) -> RepoOutcome
 {
-    RepoOutcome::Failure(RepoMessage { repo: repo_name.to_owned(), message })
+    RepoOutcome::Failure(RepoMessage { repo: repo_path.to_owned(), message })
 }
 
-pub(crate) fn skip_message(repo_name: &str, reason: String) -> RepoOutcome
+pub(crate) fn skip_message(repo_path: &str, reason: String) -> RepoOutcome
 {
     RepoOutcome::Skipped(RepoMessage {
-        repo: repo_name.to_owned(),
+        repo: repo_path.to_owned(),
         message: reason
     })
 }

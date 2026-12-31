@@ -9,8 +9,10 @@ pub fn run(
     args: &MergeArgs
 ) -> Result<Rendered>
 {
-    // Merge in each child repository
-    workspace.run(|git, repo| git.merge(repo, args))
+    // Merge in each member repo
+    workspace.run_root_first("git reset --keep ORIG_HEAD", |git, repo| {
+        git.merge(repo, args)
+    })
 }
 
 use crate::git::report::{
@@ -32,8 +34,8 @@ impl Git
 {
     fn merge(&self, repo: &Repo, args: &MergeArgs) -> GitCommandResult
     {
-        let output =
-            self.output(&repo.path, ["merge", args.commit_ish.as_str()])?;
+        let output = self
+            .output(&repo.absolute_path, ["merge", args.commit_ish.as_str()])?;
 
         command_result(
             repo,

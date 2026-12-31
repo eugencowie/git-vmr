@@ -2,11 +2,11 @@
 //! pinned open-source repositories.
 //!
 //! The first run clones each repository into the fixture directory
-//! (`DEFAULT_FIXTURE_DIR`, or `GITVMR_BENCH_FIXTURE_DIR` if set) and creates
-//! the `.gitvmr/` marker. Later runs reuse existing repository directories
-//! without fetching or pulling, so setup time is not part of the measured
-//! warm-cache wall time. Run with `mise run bench`; remove the fixture with
-//! `mise run bench:clean`.
+//! (`DEFAULT_FIXTURE_DIR`, or `GITVMR_BENCH_FIXTURE_DIR` if set) and makes
+//! the fixture a root repo whose `.gitvmr` manifest declares them. Later runs
+//! reuse existing repository directories without fetching or pulling, so setup
+//! time is not part of the measured warm-cache wall time. Run with `mise run
+//! bench`; remove the fixture with `mise run bench:clean`.
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::path::{Path, PathBuf};
@@ -387,12 +387,7 @@ fn prepare_fixture(fixture_root: &Path) -> Result<(), String>
             fixture_root.display()
         )
     })?;
-    fs::create_dir_all(fixture_root.join(".gitvmr")).map_err(|err| {
-        format!(
-            "failed to create fixture marker '{}': {err}",
-            fixture_root.join(".gitvmr").display()
-        )
-    })?;
+    prepare_root_repo(fixture_root)?;
 
     for repo in REPOS
     {
@@ -408,6 +403,113 @@ fn prepare_fixture(fixture_root: &Path) -> Result<(), String>
     }
 
     dirty_fixture(fixture_root)?;
+
+    Ok(())
+}
+
+/// Makes the fixture root a root repo declaring every benchmark repository,
+/// converting a fixture prepared with the old `.gitvmr/` marker directory.
+fn prepare_root_repo(fixture_root: &Path) -> Result<(), String>
+{
+    // Remove a legacy marker directory
+    let manifest_path = fixture_root.join(".gitvmr");
+    if manifest_path.is_dir()
+    {
+        fs::remove_dir_all(&manifest_path).map_err(|err| {
+            format!(
+                "failed to remove old fixture marker '{}': {err}",
+                manifest_path.display()
+            )
+        })?;
+    }
+
+    // Make the fixture root a Git repository
+    if !fixture_root.join(".git").exists()
+    {
+        root_git(fixture_root, &["init", "--quiet"], "initialize")?;
+    }
+
+    // Declare and ignore every benchmark repository
+    let manifest = REPOS
+        .iter()
+        .map(|repo| {
+            format!(
+                "[repo.{0}]\npath = \"{0}\"\nurl = \"{1}\"\n",
+                repo.name, repo.url
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let gitignore = REPOS
+        .iter()
+        .map(|repo| format!("/{}/\n", repo.name))
+        .collect::<String>();
+    for (file, contents) in [(".gitvmr", manifest), (".gitignore", gitignore)]
+    {
+        let path = fixture_root.join(file);
+        fs::write(&path, contents).map_err(|err| {
+            format!("failed to write '{}': {err}", path.display())
+        })?;
+    }
+
+    // Commit the declarations, so the root repo is born like any member
+    // repo the benchmarks run in
+    root_git(fixture_root, &["add", ".gitvmr", ".gitignore"], "stage")?;
+    let staged = Command::new("git")
+        .arg("-C")
+        .arg(fixture_root)
+        .args(["diff", "--cached", "--quiet"])
+        .status()
+        .map_err(|err| format!("failed to start git diff: {err}"))?;
+    if !staged.success()
+    {
+        root_git(
+            fixture_root,
+            &[
+                "-c",
+                "user.name=git-vmr bench",
+                "-c",
+                "user.email=bench@git-vmr.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "Declare benchmark repositories"
+            ],
+            "commit"
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Runs git in the fixture root repo, failing with `action` in the message.
+fn root_git(
+    fixture_root: &Path,
+    args: &[&str],
+    action: &str
+) -> Result<(), String>
+{
+    // Run git in the fixture root
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(fixture_root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("failed to start git to {action}: {err}"))?;
+
+    // Fail with the action and git's stderr
+    if !output.status.success()
+    {
+        return Err(format!(
+            "failed to {action} fixture root repo '{}': {}: {}",
+            fixture_root.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
 
     Ok(())
 }
@@ -705,11 +807,11 @@ fn run_git(
 
 fn validate_fixture(fixture_root: &Path) -> Result<(), String>
 {
-    let marker = fixture_root.join(".gitvmr");
-    if !marker.is_dir()
+    if !fixture_root.join(".gitvmr").is_file()
+        || !fixture_root.join(".git").exists()
     {
         return Err(format!(
-            "fixture root '{}' is missing .gitvmr/",
+            "fixture root '{}' is not a root repo with a .gitvmr manifest",
             fixture_root.display()
         ));
     }

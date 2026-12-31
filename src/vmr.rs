@@ -1,169 +1,204 @@
+mod candidate;
+mod ignore;
+mod manifest;
+mod membership;
 mod repo;
+mod url;
 
-use crate::config::Config;
-use crate::store::FileStore;
-use anyhow::{Context, Result, bail};
+use crate::git::Git;
+use anyhow::{Context, Result, anyhow, bail};
+pub use candidate::{Candidate, Declarable, skipped};
+pub use ignore::IgnoreFiles;
+pub use manifest::{Declaration, Manifest, ManifestEditor, RepoPath};
+pub use membership::{Classification, Membership, Place};
 use path_clean::PathClean;
-pub use repo::Repo;
+pub use repo::{Repo, RepoKind};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+pub use url::{RepoUrl, RootUrl, is_dir_sep};
 
-/// Whether `Vmr::init` created a new VMR root or found an existing one.
+/// The manifest's file name, at the VMR root.
+pub const MANIFEST: &str = ".gitvmr";
+
+/// What a directory holds, as far as git-vmr is concerned.
 #[derive(Debug, Eq, PartialEq)]
-pub enum InitOutcome
+pub enum Layout
 {
-    Created,
-    Reinitialized
+    /// No `.gitvmr` at all.
+    NoManifest,
+    /// A `.gitvmr` manifest beside `.git` (a directory, or a file in a
+    /// linked worktree): a VMR root.
+    Root,
+    /// A non-empty `.gitvmr` file with no `.git` beside it.
+    ManifestWithoutGit,
+    /// A `.gitvmr` directory: a VMR from before root repos.
+    LegacyVmr,
+    /// An empty `.gitvmr` file with no `.git` beside it: a worktree root
+    /// from before root repos.
+    LegacyWorktreeRoot
 }
 
+impl Layout
+{
+    pub fn of(dir: &Path) -> Layout
+    {
+        // Check for a manifest
+        let Ok(manifest) = fs::metadata(dir.join(MANIFEST))
+        else
+        {
+            return Layout::NoManifest;
+        };
+
+        // Classify by the manifest's kind and whether `.git` sits beside it
+        if manifest.is_dir()
+        {
+            Layout::LegacyVmr
+        }
+        else if dir.join(".git").exists()
+        {
+            Layout::Root
+        }
+        else if manifest.len() == 0
+        {
+            Layout::LegacyWorktreeRoot
+        }
+        else
+        {
+            Layout::ManifestWithoutGit
+        }
+    }
+}
+
+/// The error for a legacy worktree root at `dir`, which nothing can
+/// convert in place.
+pub fn legacy_worktree_root_error(dir: &Path) -> anyhow::Error
+{
+    anyhow!(
+        "fatal: '{}' is a legacy worktree root\n\
+         hint: remove its child worktrees with 'git worktree remove' in each \
+         repo, then recreate it with 'git vmr worktree add'",
+        dir.display()
+    )
+}
+
+/// A VMR on disk, known by its root. Only finding one there makes a `Vmr`,
+/// so its path always held a VMR root when it was found.
 #[derive(Debug)]
 pub struct Vmr
 {
-    pub path: PathBuf
+    path: PathBuf
 }
 
 impl Vmr
 {
-    pub fn new(path: &Path) -> Vmr
-    {
-        Vmr { path: path.clean() }
-    }
-
+    /// Discovers the VMR that owns `working_dir`: the nearest directory,
+    /// walking up, that is a VMR root. A filesystem check only: a root repo
+    /// on a branch without a manifest is indistinguishable from any other
+    /// Git repository.
     pub fn find(working_dir: &Path) -> Result<Vmr>
     {
         // Search working directory and ancestors
-        for dir in working_dir.ancestors()
+        for dir in working_dir.clean().ancestors()
         {
-            if Vmr::is_root(dir)
+            if let Some(vmr) = Vmr::at(dir)?
             {
-                return Ok(Vmr::new(dir));
+                return Ok(vmr);
             }
         }
 
         // Report missing VMR root
         bail!(
-            "fatal: not a virtual monorepo (or any of the parent directories): .gitvmr"
+            "fatal: not a virtual monorepo (or any of the parent \
+             directories): .gitvmr\n\
+             hint: if this is a root repo, the checked-out branch may not \
+             have a .gitvmr manifest"
         )
     }
 
-    /// Whether a directory is a VMR root, of either kind: a main root
-    /// (marker directory) or a worktree root (marker file).
-    pub fn is_root(dir: &Path) -> bool
+    /// The VMR whose root is exactly `dir`, or `None` when `dir` is not a
+    /// VMR root. Fails for the layouts from before root repos.
+    pub fn at(dir: &Path) -> Result<Option<Vmr>>
     {
-        dir.join(".gitvmr").exists()
-    }
-
-    /// Initializes a main VMR root: a `.gitvmr` marker directory holding
-    /// the default VMR config.
-    pub fn init(target_dir: &Path) -> Result<InitOutcome>
-    {
-        let vmr_dir = target_dir.join(".gitvmr");
-        let config_path = vmr_dir.join("config");
-
-        if config_path.is_file()
+        match Layout::of(dir)
         {
-            return Ok(InitOutcome::Reinitialized);
+            Layout::Root => Ok(Some(Vmr { path: dir.to_path_buf() })),
+            Layout::LegacyVmr => bail!(
+                "fatal: '{}' is a legacy virtual monorepo\n\
+                 hint: run 'git vmr init' there to convert it",
+                dir.display()
+            ),
+            Layout::LegacyWorktreeRoot => Err(legacy_worktree_root_error(dir)),
+            Layout::NoManifest | Layout::ManifestWithoutGit => Ok(None)
         }
-
-        fs::create_dir_all(&vmr_dir)
-            .context("fatal: failed to create .gitvmr directory")?;
-
-        FileStore::new(config_path, Config::default())
-            .write()
-            .context("fatal: failed to write .gitvmr/config")?;
-
-        Ok(InitOutcome::Created)
     }
 
-    /// Materializes a worktree root: the target directory with a `.gitvmr`
-    /// marker file.
-    pub fn create_worktree_root(target: &Path) -> Result<()>
+    /// The VMR root directory.
+    pub fn path(&self) -> &Path
     {
-        fs::create_dir_all(target).with_context(|| {
-            format!(
-                "fatal: failed to create worktree target '{}'",
-                target.display()
-            )
+        &self.path
+    }
+
+    /// Reads and validates the manifest from the working tree. One left
+    /// unreadable by a merge conflict is read from `HEAD` instead, with a
+    /// warning, so commands keep working while the conflict is resolved.
+    pub fn manifest(&self, git: &Git) -> Result<Manifest>
+    {
+        // Read manifest
+        let path = self.path.join(MANIFEST);
+        let text = fs::read_to_string(&path).with_context(|| {
+            format!("fatal: failed to read '{}'", path.display())
         })?;
 
-        fs::write(target.join(".gitvmr"), "").with_context(|| {
-            format!(
-                "fatal: failed to create VMR marker in '{}'",
-                target.display()
-            )
-        })
-    }
-
-    /// Dissolves a worktree root: removes the marker of either kind, then
-    /// the directory itself if it is empty.
-    pub fn remove_worktree_root(target: &Path) -> Result<()>
-    {
-        let marker = target.join(".gitvmr");
-        if marker.exists()
+        // Parse and validate manifest
+        let invalid = match Manifest::parse(&text)
         {
-            let removal = if marker.is_dir()
-            {
-                fs::remove_dir(&marker)
-            }
-            else
-            {
-                fs::remove_file(&marker)
-            };
-            removal.with_context(|| {
-                format!(
-                    "fatal: failed to remove VMR marker '{}'",
-                    marker.display()
-                )
-            })?;
-        }
+            Ok(manifest) => return Ok(manifest),
+            Err(error) => error.context(format!(
+                "fatal: invalid manifest '{}'",
+                path.display()
+            ))
+        };
 
-        match fs::remove_dir(target)
+        // Fall back to `HEAD` during a conflict, as long as that one is valid
+        let fallback = git
+            .conflicted_manifest(&self.path)
+            .and_then(|text| Manifest::parse(&text).ok());
+        match fallback
         {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty =>
-                Ok(()),
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "fatal: failed to remove empty worktree directory '{}'",
-                    target.display()
-                )
-            })
+            Some(manifest) => Ok(manifest.with_warning(
+                "'.gitvmr' has merge conflicts; using the version from HEAD \
+                 until they are resolved"
+                    .to_owned()
+            )),
+            None => Err(invalid)
         }
     }
+}
 
-    pub fn repos(&self) -> Result<Vec<Repo>>
+impl Git
+{
+    /// Whether `file` in the repo at `root` has a merge conflict that is not
+    /// marked as resolved.
+    pub fn has_conflict(&self, root: &Path, file: &str) -> Result<bool>
     {
-        let mut repos = Vec::new();
+        let unmerged =
+            self.stdout(root, ["ls-files", "--unmerged", "--", file])?;
+        Ok(!unmerged.is_empty())
+    }
 
-        // Scan immediate child directories
-        for repo_path in fs::read_dir(&self.path)
-            .with_context(|| {
-                format!(
-                    "fatal: failed to read VMR root '{}'",
-                    self.path.display()
-                )
-            })?
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-            })
-            .filter(|entry| entry.file_name() != ".gitvmr")
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>()
+    /// The manifest `HEAD` holds in the root repo at `root`, if the one in
+    /// the working tree has a merge conflict.
+    fn conflicted_manifest(&self, root: &Path) -> Option<String>
+    {
+        // Require a conflict
+        if !self.has_conflict(root, MANIFEST).ok()?
         {
-            // Add children that are Git repositories
-            if let Some(repo) = Repo::find(repo_path)
-            {
-                repos.push(repo);
-            }
+            return None;
         }
 
-        // Keep repository order deterministic
-        repos.sort_by(|a, b| a.name.cmp(&b.name));
-
-        Ok(repos)
+        // Read the version in `HEAD`
+        let text = self.stdout(root, ["show", "HEAD:.gitvmr"]).ok()?;
+        String::from_utf8(text).ok()
     }
 }
 
@@ -173,12 +208,20 @@ mod tests
     use super::*;
     use std::fs;
 
+    /// A VMR root: a root repo (a `.git` directory, enough for discovery)
+    /// carrying a manifest.
+    fn root_repo(dir: &Path)
+    {
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join(".gitvmr"), "").unwrap();
+    }
+
     #[test]
-    fn finds_marker_in_start_dir()
+    fn finds_root_repo_with_manifest_in_start_dir()
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir(tmp.path().join(".gitvmr")).unwrap();
+        root_repo(tmp.path());
 
         // Act
         let result = Vmr::find(tmp.path()).unwrap();
@@ -192,7 +235,7 @@ mod tests
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir(tmp.path().join(".gitvmr")).unwrap();
+        root_repo(tmp.path());
         fs::create_dir(tmp.path().join("child")).unwrap();
         let working_dir = tmp.path().join("child").join("..");
 
@@ -204,13 +247,14 @@ mod tests
     }
 
     #[test]
-    fn finds_marker_in_ancestor()
+    fn finds_root_repo_from_inside_a_child_repo()
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
+        root_repo(tmp.path());
         let nested = tmp.path().join("repo/src");
         fs::create_dir_all(&nested).unwrap();
-        fs::create_dir(tmp.path().join(".gitvmr")).unwrap();
+        fs::create_dir(tmp.path().join("repo/.git")).unwrap();
 
         // Act
         let result = Vmr::find(&nested).unwrap();
@@ -220,173 +264,98 @@ mod tests
     }
 
     #[test]
-    fn errors_when_marker_is_missing()
+    fn accepts_a_git_file_beside_the_manifest()
+    {
+        // Arrange: a linked worktree's `.git` is a file
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        fs::write(tmp.path().join(".gitvmr"), "").unwrap();
+
+        // Act
+        let result = Vmr::find(tmp.path()).unwrap();
+
+        // Assert
+        assert_eq!(result.path, tmp.path());
+    }
+
+    #[test]
+    fn nearest_vmr_wins()
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
+        root_repo(tmp.path());
+        let inner = tmp.path().join("inner");
+        root_repo(&inner);
+
+        // Act
+        let result = Vmr::find(&inner).unwrap();
+
+        // Assert
+        assert_eq!(result.path, inner);
+    }
+
+    #[test]
+    fn errors_when_no_root_repo_carries_a_manifest()
+    {
+        // Arrange: a Git repository without a manifest is not a VMR
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
 
         // Act
         let err = Vmr::find(tmp.path()).unwrap_err();
 
         // Assert
-        assert!(format!("{err:#}").contains("not a virtual monorepo"));
-    }
-
-    #[test]
-    fn is_root_accepts_marker_directory_and_file()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let main_root = tmp.path().join("main");
-        fs::create_dir_all(main_root.join(".gitvmr")).unwrap();
-        let worktree_root = tmp.path().join("worktree");
-        fs::create_dir_all(&worktree_root).unwrap();
-        fs::write(worktree_root.join(".gitvmr"), "").unwrap();
-        let plain = tmp.path().join("plain");
-        fs::create_dir_all(&plain).unwrap();
-
-        // Assert
-        assert!(Vmr::is_root(&main_root));
-        assert!(Vmr::is_root(&worktree_root));
-        assert!(!Vmr::is_root(&plain));
-    }
-
-    #[test]
-    fn init_creates_marker_directory_with_config()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-
-        // Act
-        let outcome = Vmr::init(tmp.path()).unwrap();
-
-        // Assert
-        assert_eq!(outcome, InitOutcome::Created);
-        assert!(tmp.path().join(".gitvmr").is_dir());
-        assert!(tmp.path().join(".gitvmr/config").is_file());
-    }
-
-    #[test]
-    fn init_detects_an_existing_root()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        Vmr::init(tmp.path()).unwrap();
-        let config =
-            fs::read_to_string(tmp.path().join(".gitvmr/config")).unwrap();
-
-        // Act
-        let outcome = Vmr::init(tmp.path()).unwrap();
-
-        // Assert
-        assert_eq!(outcome, InitOutcome::Reinitialized);
         assert_eq!(
-            fs::read_to_string(tmp.path().join(".gitvmr/config")).unwrap(),
-            config
+            format!("{err:#}"),
+            "fatal: not a virtual monorepo (or any of the parent \
+             directories): .gitvmr\n\
+             hint: if this is a root repo, the checked-out branch may not \
+             have a .gitvmr manifest"
         );
     }
 
     #[test]
-    fn create_worktree_root_materializes_directory_and_marker_file()
+    fn errors_on_a_legacy_vmr()
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("feature");
+        fs::create_dir_all(tmp.path().join(".gitvmr")).unwrap();
+        let nested = tmp.path().join("backend");
+        fs::create_dir(&nested).unwrap();
 
         // Act
-        Vmr::create_worktree_root(&target).unwrap();
+        let err = Vmr::find(&nested).unwrap_err();
 
         // Assert
-        assert!(target.is_dir());
-        assert!(target.join(".gitvmr").is_file());
-        assert!(Vmr::is_root(&target));
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "fatal: '{}' is a legacy virtual monorepo\n\
+                 hint: run 'git vmr init' there to convert it",
+                tmp.path().display()
+            )
+        );
     }
 
     #[test]
-    fn remove_worktree_root_removes_marker_file_and_empty_directory()
+    fn errors_on_a_legacy_worktree_root()
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("feature");
-        Vmr::create_worktree_root(&target).unwrap();
+        fs::write(tmp.path().join(".gitvmr"), "").unwrap();
 
         // Act
-        Vmr::remove_worktree_root(&target).unwrap();
+        let err = Vmr::find(tmp.path()).unwrap_err();
 
         // Assert
-        assert!(!target.exists());
-    }
-
-    #[test]
-    fn remove_worktree_root_removes_marker_directory()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("feature");
-        fs::create_dir_all(target.join(".gitvmr")).unwrap();
-
-        // Act
-        Vmr::remove_worktree_root(&target).unwrap();
-
-        // Assert
-        assert!(!target.exists());
-    }
-
-    #[test]
-    fn remove_worktree_root_keeps_non_empty_directories()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("feature");
-        Vmr::create_worktree_root(&target).unwrap();
-        fs::write(target.join("keep.txt"), "contents").unwrap();
-
-        // Act
-        Vmr::remove_worktree_root(&target).unwrap();
-
-        // Assert
-        assert!(!target.join(".gitvmr").exists());
-        assert!(target.join("keep.txt").exists());
-    }
-
-    #[test]
-    fn remove_worktree_root_tolerates_missing_target()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-
-        // Act
-        let result = Vmr::remove_worktree_root(&tmp.path().join("missing"));
-
-        // Assert
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn vmr_repos_skips_non_git_dirs_and_sorts_by_name()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir(tmp.path().join(".gitvmr")).unwrap();
-        fs::create_dir(tmp.path().join("zeta")).unwrap();
-        fs::create_dir(tmp.path().join("zeta/.git")).unwrap();
-        fs::create_dir(tmp.path().join("docs")).unwrap();
-        fs::create_dir(tmp.path().join("alpha")).unwrap();
-        fs::create_dir(tmp.path().join("alpha/.git")).unwrap();
-        let vmr = Vmr::find(tmp.path()).unwrap();
-
-        // Act
-        let repos = vmr.repos().unwrap();
-
-        // Assert
-        assert_eq!(repos, vec![
-            repo(tmp.path(), "alpha"),
-            repo(tmp.path(), "zeta")
-        ]);
-    }
-
-    fn repo(root: &Path, name: &str) -> Repo
-    {
-        Repo { name: name.to_owned(), path: root.join(name) }
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "fatal: '{}' is a legacy worktree root\n\
+                 hint: remove its child worktrees with 'git worktree remove' \
+                 in each repo, then recreate it with 'git vmr worktree add'",
+                tmp.path().display()
+            )
+        );
     }
 }

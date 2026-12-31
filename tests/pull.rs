@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    clone_repo, git, git_output, git_vmr, init_repo, init_vmr, write_commit
+    clone_repo, declare, git, git_output, git_vmr, init_repo, init_vmr,
+    write_commit
 };
 use predicates::prelude::*;
 use std::fs;
@@ -33,7 +34,7 @@ fn pull_updates_working_trees_across_multiple_child_repositories()
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&sources).expect("failed to create sources dir");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    init_vmr(&vmr);
+    init_vmr(&vmr, &["backend", "frontend"]);
 
     let backend_source =
         setup_remote_repo(&sources.join("backend"), "backend.txt");
@@ -77,7 +78,7 @@ fn pull_forwards_repository_and_refspec_arguments()
     let source = setup_remote_repo(&sources.join("source"), "README.md");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    init_vmr(&vmr);
+    init_vmr(&vmr, &["backend"]);
     let backend = vmr.join("backend");
     clone_repo(&source, &backend);
 
@@ -91,7 +92,8 @@ fn pull_forwards_repository_and_refspec_arguments()
         .success()
         .stdout(
             predicate::str::contains("Updating")
-                .and(predicate::str::contains("(backend)").not())
+                .and(predicate::str::contains("(backend)"))
+                .and(predicate::str::contains("no remote (.)"))
         )
         .stderr(predicate::str::is_empty());
 
@@ -108,7 +110,7 @@ fn pull_treats_single_positional_argument_as_repository()
     let source = setup_remote_repo(&sources.join("source"), "README.md");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    init_vmr(&vmr);
+    init_vmr(&vmr, &["backend"]);
     let backend = vmr.join("backend");
     clone_repo(&source, &backend);
     git(&backend, ["remote", "rename", "origin", "main"]);
@@ -121,7 +123,8 @@ fn pull_treats_single_positional_argument_as_repository()
         .success()
         .stdout(
             predicate::str::contains("Updating")
-                .and(predicate::str::contains("(backend)").not())
+                .and(predicate::str::contains("(backend)"))
+                .and(predicate::str::contains("no remote (.)"))
         )
         .stderr(predicate::str::is_empty());
 
@@ -129,34 +132,39 @@ fn pull_treats_single_positional_argument_as_repository()
 }
 
 #[test]
-fn pull_skips_non_git_children_and_empty_vmrs_succeed_quietly()
+fn pull_skips_non_git_children_and_empty_vmrs_succeed()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .arg("pull")
         .assert()
         .success()
-        .stdout(predicate::str::is_empty())
+        .stdout("no remote\n")
         .stderr(predicate::str::is_empty());
 
+    // Arrange
     let sources = tmp.path().join("sources");
     fs::create_dir(&sources).expect("failed to create sources dir");
     let source = setup_remote_repo(&sources.join("source"), "README.md");
     let backend = tmp.path().join("backend");
     clone_repo(&source, &backend);
+    declare(tmp.path(), &["backend"]);
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .arg("pull")
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("Already up to date.")
-                .and(predicate::str::contains("(backend)").not())
+            predicate::str::contains("Already up to date. (backend)")
+                .and(predicate::str::contains("no remote (.)"))
         )
         .stderr(predicate::str::is_empty());
 }
@@ -169,7 +177,7 @@ fn pull_failure_does_not_stop_successful_repositories()
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&sources).expect("failed to create sources dir");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    init_vmr(&vmr);
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend_source =
         setup_remote_repo(&sources.join("backend"), "README.md");
     let frontend_source =
@@ -178,7 +186,7 @@ fn pull_failure_does_not_stop_successful_repositories()
     let frontend = vmr.join("frontend");
     clone_repo(&backend_source, &backend);
     clone_repo(&frontend_source, &frontend);
-    git(&backend, ["remote", "remove", "origin"]);
+    git(&backend, ["remote", "rename", "origin", "upstream"]);
     write_commit(&frontend_source, "README.md", "updated\n", "update");
 
     git_vmr()
@@ -201,15 +209,15 @@ fn pull_reports_success_failure_and_failure_order_with_repository_suffixes()
     let source = setup_remote_repo(&tmp.path().join("source"), "README.md");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    init_vmr(&vmr);
+    init_vmr(&vmr, &["alpha", "backend", "zeta"]);
     let alpha = vmr.join("alpha");
     let backend = vmr.join("backend");
     let zeta = vmr.join("zeta");
     clone_repo(&source, &alpha);
     clone_repo(&source, &backend);
     clone_repo(&source, &zeta);
-    git(&alpha, ["remote", "remove", "origin"]);
-    git(&zeta, ["remote", "remove", "origin"]);
+    git(&alpha, ["remote", "rename", "origin", "upstream"]);
+    git(&zeta, ["remote", "rename", "origin", "upstream"]);
     write_commit(&source, "README.md", "updated\n", "update");
 
     git_vmr()
@@ -230,7 +238,7 @@ fn pull_delegates_missing_upstream_to_git()
     let source = setup_remote_repo(&tmp.path().join("source"), "README.md");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    init_vmr(&vmr);
+    init_vmr(&vmr, &["backend"]);
     let backend = vmr.join("backend");
     clone_repo(&source, &backend);
     git(&backend, ["branch", "--unset-upstream"]);
@@ -240,13 +248,10 @@ fn pull_delegates_missing_upstream_to_git()
         .arg("pull")
         .assert()
         .failure()
-        .stdout(predicate::str::is_empty())
-        .stderr(
-            predicate::str::contains(
-                "There is no tracking information for the current branch."
-            )
-            .and(predicate::str::contains("(backend)").not())
-        );
+        .stdout("no remote (.)\n")
+        .stderr(predicate::str::contains(
+            "There is no tracking information for the current branch. (backend)"
+        ));
 }
 
 #[test]
@@ -257,7 +262,7 @@ fn conflicted_pull_remains_for_user_resolution_without_rollback()
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&sources).expect("failed to create sources dir");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    init_vmr(&vmr);
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend_source =
         setup_remote_repo(&sources.join("backend"), "README.md");
     let frontend_source =
@@ -291,7 +296,7 @@ fn pull_uses_nested_working_dir_and_global_c_option_for_discovery()
     let source = setup_remote_repo(&tmp.path().join("source"), "README.md");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    init_vmr(&vmr);
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
     clone_repo(&source, &backend);
@@ -305,7 +310,8 @@ fn pull_uses_nested_working_dir_and_global_c_option_for_discovery()
         .success()
         .stdout(
             predicate::str::contains("Updating")
-                .and(predicate::str::contains("(backend, frontend)").not())
+                .and(predicate::str::contains("(backend, frontend)"))
+                .and(predicate::str::contains("no remote (.)"))
         )
         .stderr(predicate::str::is_empty());
 
@@ -319,7 +325,8 @@ fn pull_uses_nested_working_dir_and_global_c_option_for_discovery()
         .success()
         .stdout(
             predicate::str::contains("Updating")
-                .and(predicate::str::contains("(backend, frontend)").not())
+                .and(predicate::str::contains("(backend, frontend)"))
+                .and(predicate::str::contains("no remote (.)"))
         )
         .stderr(predicate::str::is_empty());
 

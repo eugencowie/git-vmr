@@ -40,6 +40,7 @@ pub use rebase::RebaseArgs;
 pub use reset::ResetArgs;
 pub use restore::RestoreArgs;
 pub use rm::RmArgs;
+use std::io::Write;
 pub use switch::SwitchArgs;
 pub use tag::TagArgs;
 pub use worktree::WorktreeCommand;
@@ -47,7 +48,7 @@ pub use worktree::WorktreeCommand;
 #[derive(Subcommand)]
 pub enum Command
 {
-    // Clone and init run before a VMR exists
+    // Clone and init build a VMR rather than open one
     Clone(CloneArgs),
     Init(InitArgs),
 
@@ -57,7 +58,7 @@ pub enum Command
 }
 
 // A workspace command runs inside an opened workspace: the VMR is discovered
-// and its child repos snapshotted before the command sees anything. Not a doc
+// and its member repos snapshotted before the command sees anything. Not a doc
 // comment — clap would surface it as the application's help text.
 #[derive(Subcommand)]
 pub enum WorkspaceCommand
@@ -95,7 +96,14 @@ pub enum WorkspaceCommand
 
 impl Command
 {
-    pub fn run(&self, context: &CliContext) -> Result<Rendered>
+    /// Runs the command. A workspace command first opens the workspace,
+    /// reporting its load warnings to `stderr` before the command sees
+    /// anything.
+    pub fn run(
+        &self,
+        context: &CliContext,
+        stderr: &mut impl Write
+    ) -> Result<Rendered>
     {
         match self
         {
@@ -105,9 +113,18 @@ impl Command
 
             Command::Workspace(command) =>
             {
+                // Open workspace
                 let workspace =
-                    Workspace::find(&context.git, &context.working_dir)?;
-                command.run(&workspace, context)
+                    Workspace::open(&context.git, &context.working_dir)?;
+
+                // Report workspace load warnings without failing the command
+                for warning in workspace.warnings()
+                {
+                    let _ = writeln!(stderr, "warning: {warning}");
+                }
+
+                // Run command
+                command.run(workspace, context)
             }
         }
     }
@@ -117,57 +134,56 @@ impl WorkspaceCommand
 {
     fn run(
         &self,
-        workspace: &Workspace,
+        workspace: Workspace,
         context: &CliContext
     ) -> Result<Rendered>
     {
+        // Add and rm take the workspace, since they can change its membership
+        let opened = &workspace;
         match self
         {
             WorkspaceCommand::Add(args) => add::run(workspace, context, args),
 
-            WorkspaceCommand::Mv(args) => mv::run(workspace, context, args),
+            WorkspaceCommand::Mv(args) => mv::run(opened, context, args),
 
             WorkspaceCommand::Restore(args) =>
-                restore::run(workspace, context, args),
+                restore::run(opened, context, args),
 
             WorkspaceCommand::Rm(args) => rm::run(workspace, context, args),
 
-            WorkspaceCommand::Status => status::run(workspace, context),
+            WorkspaceCommand::Status => status::run(opened, context),
 
-            WorkspaceCommand::Diff(args) => diff::run(workspace, context, args),
+            WorkspaceCommand::Diff(args) => diff::run(opened, context, args),
 
             WorkspaceCommand::Branch(args) =>
-                branch::run(workspace, context, args),
+                branch::run(opened, context, args),
 
             WorkspaceCommand::Commit(args) =>
-                commit::run(workspace, context, args),
+                commit::run(opened, context, args),
 
-            WorkspaceCommand::Merge(args) =>
-                merge::run(workspace, context, args),
+            WorkspaceCommand::Merge(args) => merge::run(opened, context, args),
 
             WorkspaceCommand::Rebase(args) =>
-                rebase::run(workspace, context, args),
+                rebase::run(opened, context, args),
 
-            WorkspaceCommand::Reset(args) =>
-                reset::run(workspace, context, args),
+            WorkspaceCommand::Reset(args) => reset::run(opened, context, args),
 
             WorkspaceCommand::Switch(args) =>
-                switch::run(workspace, context, args),
+                switch::run(opened, context, args),
 
-            WorkspaceCommand::Tag(args) => tag::run(workspace, context, args),
+            WorkspaceCommand::Tag(args) => tag::run(opened, context, args),
 
-            WorkspaceCommand::Fetch(args) =>
-                fetch::run(workspace, context, args),
+            WorkspaceCommand::Fetch(args) => fetch::run(opened, context, args),
 
-            WorkspaceCommand::Pull(args) => pull::run(workspace, context, args),
+            WorkspaceCommand::Pull(args) => pull::run(opened, context, args),
 
-            WorkspaceCommand::Push(args) => push::run(workspace, context, args),
+            WorkspaceCommand::Push(args) => push::run(opened, context, args),
 
             WorkspaceCommand::Worktree { command } =>
-                worktree::run(workspace, context, command),
+                worktree::run(opened, context, command),
 
             WorkspaceCommand::Foreach(args) =>
-                foreach::run(workspace, context, args),
+                foreach::run(opened, context, args),
         }
     }
 }

@@ -52,6 +52,57 @@ pub(crate) fn fail(rendered: Rendered, message: String) -> anyhow::Error
     anyhow::Error::new(Failed { rendered, message })
 }
 
+/// Puts `first`, what a command already did or noted, before the result of
+/// the rest of it, whether each succeeded or failed.
+pub fn after(
+    first: Result<Rendered>,
+    rest: Result<Rendered>
+) -> Result<Rendered>
+{
+    // Take the output and failure message of each
+    let (mut rendered, first_message) = parts(first);
+    let (rest, rest_message) = parts(rest);
+
+    // Append the rest
+    rendered.stdout.push_str(&rest.stdout);
+    rendered.stderr.push_str(&rest.stderr);
+    rendered.pager = rest.pager;
+    let messages =
+        first_message.into_iter().chain(rest_message).collect::<Vec<_>>();
+    if messages.is_empty()
+    {
+        Ok(rendered)
+    }
+    else
+    {
+        Err(fail(rendered, messages.join("\n")))
+    }
+}
+
+/// The output of a command, and its message if it failed.
+fn parts(result: Result<Rendered>) -> (Rendered, Option<String>)
+{
+    match result
+    {
+        Ok(rendered) => (rendered, None),
+        Err(error) => match error.downcast::<Failed>()
+        {
+            Ok(failed) => (failed.rendered, Some(failed.message)),
+            Err(error) => (Rendered::default(), Some(format!("{error:#}")))
+        }
+    }
+}
+
+/// Warnings on stderr, one per line.
+pub fn warnings(warnings: &[String]) -> Rendered
+{
+    let stderr = warnings
+        .iter()
+        .map(|warning| format!("warning: {warning}\n"))
+        .collect();
+    Rendered { stderr, ..Rendered::default() }
+}
+
 /// The single print choke point: flushes rendered output to the right
 /// streams and reduces the command result to pass or fail.
 pub fn emit(result: Result<Rendered>) -> Result<()>
@@ -171,10 +222,10 @@ pub(crate) enum SuffixPolicy
 
 const SUFFIX_NAME_LIMIT: usize = 3;
 
-/// The repo-list suffix: the parenthesised list of child repo names appended,
-/// with its leading space, to a line that does not apply to every child repo
-/// in scope. Empty when the group covers all `total` repos — no suffix means
-/// "everyone".
+/// The repo-list suffix: the parenthesised list of member repo paths
+/// appended, with its leading space, to a line that does not apply to every
+/// member repo in scope. Empty when the group covers all `total` repos — no
+/// suffix means "everyone".
 pub(crate) fn repo_list_suffix(
     repos: &[&str],
     total: usize,

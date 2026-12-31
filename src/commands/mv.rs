@@ -36,7 +36,7 @@ pub fn run(
 }
 
 /// The result of a move: one outcome per executed move entry, plus the
-/// names of the child repos in the command's routed scope — every source's
+/// paths of the member repos in the command's routed scope — every source's
 /// repo and the destination's, duplicates included. Entries and scope can
 /// differ when several entries move between the same repos.
 struct MoveOutcomes
@@ -56,6 +56,18 @@ struct MoveOutcomes
 /// disk, with the deletion and addition left unstaged.
 fn mv(workspace: &Workspace, args: &MvArgs) -> Result<MoveOutcomes>
 {
+    // Refuse to move a child repo itself, which everything that names its
+    // path would have to follow
+    if let Some(child) =
+        args.sources.iter().find_map(|source| workspace.child_root(source))
+    {
+        bail!(
+            "error: moving child repo '{child}' is not supported yet\n\
+             hint: edit its path in .gitvmr, .gitignore and .ignore, then \
+             move the directory"
+        );
+    }
+
     // Route all operands before moving anything
     let git = workspace.git();
     let sources = args
@@ -66,22 +78,24 @@ fn mv(workspace: &Workspace, args: &MvArgs) -> Result<MoveOutcomes>
     let destination = workspace.route_single(&args.destination)?;
     let scope_repos = sources
         .iter()
-        .map(|(repo, _)| repo.name.clone())
-        .chain(std::iter::once(destination.0.name.clone()))
+        .map(|(repo, _)| repo.path.clone())
+        .chain(std::iter::once(destination.0.path.clone()))
         .collect::<Vec<_>>();
 
+    // Let git move a single source within one repo
     if sources.len() == 1 && sources[0].0 == destination.0
     {
         let (repo, source_relative) = &sources[0];
         return Ok(MoveOutcomes {
             outcomes: vec![in_repo_outcome(
                 repo,
-                git.mv(&repo.path, source_relative, &destination.1)
+                git.mv(&repo.absolute_path, source_relative, &destination.1)
             )],
             scope_repos
         });
     }
 
+    // Plan any other move in full, then execute it
     let plan = MovePlan::build(git, sources, destination)?;
     Ok(MoveOutcomes { outcomes: execute_plan(git, plan), scope_repos })
 }
@@ -139,7 +153,7 @@ impl MovePlan
         if multi_source
         {
             let destination_path =
-                destination_repo.path.join(&destination_relative);
+                destination_repo.absolute_path.join(&destination_relative);
             if !destination_path.is_dir()
             {
                 bail!(
@@ -151,7 +165,7 @@ impl MovePlan
 
         for (source_repo, source_relative) in sources
         {
-            git.ensure_tracked(&source_repo.path, &source_relative)?;
+            git.ensure_tracked(&source_repo.absolute_path, &source_relative)?;
 
             let final_destination_relative = if multi_source
             {
@@ -164,13 +178,14 @@ impl MovePlan
             {
                 final_destination_path(
                     &source_relative,
-                    &destination_repo.path,
+                    &destination_repo.absolute_path,
                     &destination_relative
                 )?
             };
 
-            let destination_key =
-                destination_repo.path.join(&final_destination_relative);
+            let destination_key = destination_repo
+                .absolute_path
+                .join(&final_destination_relative);
             if !final_destinations.insert(destination_key.clone())
             {
                 bail!(
@@ -222,7 +237,7 @@ fn execute_plan(git: &Git, plan: MovePlan) -> Vec<GitCommandResult>
         return vec![in_repo_outcome(
             &plan.destination_repo,
             git.mv_to_directory(
-                &plan.destination_repo.path,
+                &plan.destination_repo.absolute_path,
                 &sources,
                 &plan.destination_relative
             )
@@ -237,21 +252,24 @@ fn in_repo_outcome(repo: &Repo, result: Result<()>) -> GitCommandResult
     Ok(match result
     {
         Ok(()) => quiet_success(),
-        Err(error) => failure_message(&repo.name, format!("{error:#}"))
+        Err(error) => failure_message(&repo.path, format!("{error:#}"))
     })
 }
 
 fn mv_between_repos(git: &Git, entry: MovePlanEntry) -> GitCommandResult
 {
-    let source_path = entry.source_repo.path.join(&entry.source_relative);
-    let destination_path =
-        entry.destination_repo.path.join(&entry.final_destination_relative);
+    let source_path =
+        entry.source_repo.absolute_path.join(&entry.source_relative);
+    let destination_path = entry
+        .destination_repo
+        .absolute_path
+        .join(&entry.final_destination_relative);
 
-    // Move the worktree path across child repositories
+    // Move the file or directory from one repo to the other
     if let Err(error) = fs::rename(&source_path, &destination_path)
     {
         return Ok(failure_message(
-            &entry.source_repo.name,
+            &entry.source_repo.path,
             format!(
                 "fatal: failed to move '{}' to '{}': {error}",
                 source_path.display(),
@@ -262,27 +280,27 @@ fn mv_between_repos(git: &Git, entry: MovePlanEntry) -> GitCommandResult
 
     // Stage the source deletion and destination addition in their repositories
     if let Err(error) =
-        git.add_path(&entry.source_repo.path, &entry.source_relative)
+        git.add_path(&entry.source_repo.absolute_path, &entry.source_relative)
     {
         return Ok(failure_message(
-            &entry.source_repo.name,
+            &entry.source_repo.path,
             format!(
                 "fatal: failed to stage source deletion in '{}': {error:#}",
-                entry.source_repo.path.display()
+                entry.source_repo.absolute_path.display()
             )
         ));
     }
 
     if let Err(error) = git.add_path(
-        &entry.destination_repo.path,
+        &entry.destination_repo.absolute_path,
         &entry.final_destination_relative
     )
     {
         return Ok(failure_message(
-            &entry.destination_repo.name,
+            &entry.destination_repo.path,
             format!(
                 "fatal: failed to stage destination addition in '{}': {error:#}",
-                entry.destination_repo.path.display()
+                entry.destination_repo.absolute_path.display()
             )
         ));
     }
@@ -486,7 +504,7 @@ mod tests
             ""
         ));
         let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let outcomes = mv(&workspace, &MvArgs {
@@ -524,7 +542,7 @@ mod tests
         let fake = Arc::new(tracked_file(&tmp, fake, "backend", "b.txt"));
         fs::create_dir(tmp.path().join("backend/docs")).unwrap();
         let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let outcomes = mv(&workspace, &MvArgs {
@@ -564,7 +582,7 @@ mod tests
             .on(["add", "--", "settings.toml"], 0, "", "");
         let fake = Arc::new(tracked_file(&tmp, fake, "backend", "config.toml"));
         let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let outcomes = mv(&workspace, &MvArgs {
@@ -604,7 +622,7 @@ mod tests
         let fake = Arc::new(tracked_file(&tmp, fake, "frontend", "notes.md"));
         fs::create_dir(tmp.path().join("backend/docs")).unwrap();
         let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let result = mv(&workspace, &MvArgs {
@@ -631,7 +649,7 @@ mod tests
         let fake = tracked_file(&tmp, fake, "backend", "a.txt");
         let fake = Arc::new(tracked_file(&tmp, fake, "backend", "b.txt"));
         let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let result = mv(&workspace, &MvArgs {
@@ -665,7 +683,7 @@ mod tests
         let fake = Arc::new(tracked_file(&tmp, fake, "backend", "b.txt"));
         fs::create_dir(tmp.path().join("frontend/docs")).unwrap();
         let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let outcomes = mv(&workspace, &MvArgs {
@@ -711,7 +729,7 @@ mod tests
             );
         let fake = Arc::new(tracked_file(&tmp, fake, "backend", "config.toml"));
         let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let outcomes = mv(&workspace, &MvArgs {

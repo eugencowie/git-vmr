@@ -9,22 +9,54 @@ pub fn run(
     args: &PushArgs
 ) -> Result<Rendered>
 {
-    // Push, in each child repository, only the useful subset of the push:
+    // Push, in each member repo, only the useful subset of the push:
     // a repo may report per-refspec skips alongside its push result.
     let results =
         workspace.map(|git, repo| Ok(git.classified_push(repo, args)))?;
 
-    render::outcomes(
+    let result = render::outcomes(
         results.into_iter().flatten().collect(),
-        workspace.repos().iter().map(|repo| repo.name.as_str())
-    )
+        workspace.members().iter().map(|repo| repo.path.as_str())
+    );
+
+    // Warn that clones will lack child repos declared without a URL,
+    // whether or not the push succeeded: pushing is when a VMR is shared
+    let warnings = render::warnings(&incomplete_declarations(workspace)?);
+    render::after(Ok(warnings), result)
+}
+
+/// A warning for each child repo that has a remote but no manifest URL. One
+/// without a remote is already reported as skipped.
+fn incomplete_declarations(workspace: &Workspace) -> Result<Vec<String>>
+{
+    // Find the child repos declared without a URL
+    let without_url = workspace
+        .children()
+        .iter()
+        .filter(|repo| matches!(repo.kind, RepoKind::Child { url: None, .. }))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    // Warn about those that have a remote. Failing to check is no reason to
+    // lose the push's own report, which has the same failure in it
+    let warnings = workspace.map_in(&without_url, |git, repo| {
+        let has_remote = git.has_remote(&repo.absolute_path).unwrap_or(false);
+        Ok(has_remote.then(|| {
+            format!(
+                "'{}' has no URL in .gitvmr, so clones of this VMR won't \
+                 include it",
+                repo.path
+            )
+        }))
+    })?;
+    Ok(warnings.into_iter().flatten().collect())
 }
 
 use crate::git::report::{
     FailureReport, OnEmpty, Streams, SuccessReport, command_result
 };
 use crate::git::{Git, GitCommandResult, Head, skip_message, stderr};
-use crate::vmr::Repo;
+use crate::vmr::{Repo, RepoKind};
 use anyhow::bail;
 use std::ffi::OsString;
 use std::path::Path;
@@ -89,7 +121,8 @@ impl PushPlan
 /// A repository argument that cannot be a configured remote name — git
 /// forbids '/' and ':' in remote names — is a URL or path: there is no
 /// local picture of it, and typing one is the strongest push intent, so
-/// the whole push delegates unfiltered.
+/// the whole push delegates unfiltered. It names one repository, so only the
+/// root repo is pushed there.
 fn is_url(repository: &str) -> bool
 {
     repository.contains('/')
@@ -189,16 +222,42 @@ impl Git
         args: &PushArgs
     ) -> Vec<GitCommandResult>
     {
-        let plan = match self.plan_push(&repo.path, args)
+        // Push the root repo to a URL even if it has no remote, and child
+        // repos to their own remotes instead
+        let to_url = args.repository.as_deref().is_some_and(is_url);
+        let own_remotes = PushArgs { repository: None, refspecs: Vec::new() };
+        let args = if to_url && repo.kind != RepoKind::Root
+        {
+            &own_remotes
+        }
+        else
+        {
+            args
+        };
+
+        // Skip a repo with no remote configured
+        if !(to_url && repo.kind == RepoKind::Root)
+        {
+            match self.skip_without_remote(repo)
+            {
+                Ok(Some(skip)) => return vec![Ok(skip)],
+                Ok(None) => (),
+                Err(error) => return vec![Err(error)]
+            }
+        }
+
+        // Plan the push
+        let plan = match self.plan_push(&repo.absolute_path, args)
         {
             Ok(plan) => plan,
             Err(error) => return vec![Err(error)]
         };
 
+        // Report the skipped refspecs, then push the useful subset
         let mut results = plan
             .skips
             .into_iter()
-            .map(|reason| Ok(skip_message(&repo.name, reason)))
+            .map(|reason| Ok(skip_message(&repo.path, reason)))
             .collect::<Vec<_>>();
 
         if let Some(refspecs) = plan.attempt
@@ -603,7 +662,7 @@ impl Git
 
         args.extend(refspecs.iter().map(OsString::from));
 
-        let output = self.output(&repo.path, args)?;
+        let output = self.output(&repo.absolute_path, args)?;
 
         command_result(
             repo,
@@ -620,6 +679,27 @@ mod tests
     use super::*;
     use crate::git::{RepoOutcome, ScriptedFake};
     use crate::test_support::repo;
+
+    #[test]
+    fn skips_a_repo_with_no_remote_without_planning_a_push()
+    {
+        // Arrange
+        let git = Git::with(ScriptedFake::new().on(["remote"], 0, "", ""));
+        let args = PushArgs { repository: None, refspecs: vec![] };
+
+        // Act
+        let mut outcomes =
+            git.classified_push(&repo("backend", "/vmr/backend"), &args);
+
+        // Assert
+        assert_eq!(outcomes.len(), 1);
+        let RepoOutcome::Skipped(message) = outcomes.remove(0).unwrap()
+        else
+        {
+            panic!("expected a skip");
+        };
+        assert_eq!(message.message, "no remote");
+    }
 
     #[test]
     fn push_success_reports_stderr_before_stdout()

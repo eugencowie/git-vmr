@@ -1,6 +1,7 @@
 //! Run pipeline: the fixed sequence every invocation passes through after
-//! parsing — build context, report load warnings, execute and report the
-//! command, record analytics, check for updates, save state. Notices never
+//! parsing — build context, report load warnings, open the workspace and
+//! report its load warnings (workspace commands only), execute and report
+//! the command, record analytics, check for updates, save state. Notices never
 //! fail the command; the exit code mirrors the command result.
 
 use super::Cli;
@@ -37,7 +38,8 @@ pub fn run(cli: Cli) -> Result<()>
 }
 
 /// Build the context and run the pipeline in order: report load warnings,
-/// execute and report the command, record analytics, check for updates,
+/// open the workspace and report its load warnings, execute and report the
+/// command, record analytics, check for updates,
 /// save state. Notices go to `stderr` and never fail the command; the
 /// returned result mirrors the command's.
 #[expect(
@@ -66,9 +68,10 @@ fn run_with(
         let _ = writeln!(stderr, "warning: {warning}");
     }
 
-    // Run command
+    // Run command, which opens the workspace and reports its load warnings
+    // if it needs one
     let start = Instant::now();
-    let result = command.run(&context);
+    let result = command.run(&context, stderr);
     let result = render::emit(result);
 
     // Record analytics
@@ -107,6 +110,8 @@ mod tests
 {
     use super::*;
     use crate::commands::WorkspaceCommand;
+    use crate::git::Git;
+    use crate::test_support::root_repo;
     use std::cell::RefCell;
     use std::fs;
     use std::path::Path;
@@ -120,11 +125,12 @@ mod tests
         }
     }
 
-    /// A VMR root with no child repos: status runs across zero repos
-    /// without spawning git.
-    fn empty_vmr(dir: &Path)
+    /// A VMR root declaring `declared`, none of them cloned: status runs
+    /// in the root repo alone.
+    fn root_only_vmr(dir: &Path, declared: &[&str])
     {
-        fs::create_dir(dir.join(".gitvmr")).unwrap();
+        Git::subprocess().stdout(dir, ["init", "--quiet"]).unwrap();
+        root_repo(dir, declared);
     }
 
     /// Run a status command through the pipeline, capturing what reached
@@ -156,7 +162,7 @@ mod tests
     #[test]
     fn failing_command_records_failure_and_keeps_its_exit()
     {
-        // Arrange: no VMR marker, so status fails before any git spawn
+        // Arrange: not a VMR, so status fails before any git spawn
         let tmp = tempfile::tempdir().unwrap();
         let event = RefCell::new(None);
         let mut stderr = Vec::new();
@@ -184,7 +190,7 @@ mod tests
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        empty_vmr(tmp.path());
+        root_only_vmr(tmp.path(), &[]);
         let order = RefCell::new(Vec::new());
         let mut stderr = Vec::new();
 
@@ -214,7 +220,7 @@ mod tests
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        empty_vmr(tmp.path());
+        root_only_vmr(tmp.path(), &[]);
         let mut stderr = Vec::new();
 
         // Act
@@ -237,7 +243,7 @@ mod tests
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
-        empty_vmr(tmp.path());
+        root_only_vmr(tmp.path(), &[]);
         let state_path = tmp.path().join("state.toml");
         fs::write(&state_path, "not = valid = toml").unwrap();
         let mut stderr = Vec::new();
@@ -264,7 +270,7 @@ mod tests
         // Arrange: a directory at the state path is unreadable (poisoning
         // the store so save always writes) and unwritable (failing it)
         let tmp = tempfile::tempdir().unwrap();
-        empty_vmr(tmp.path());
+        root_only_vmr(tmp.path(), &[]);
         let state_path = tmp.path().join("state.toml");
         fs::create_dir(&state_path).unwrap();
         let mut stderr = Vec::new();
@@ -283,5 +289,31 @@ mod tests
         let stderr = String::from_utf8(stderr).unwrap();
         assert!(stderr.contains("using defaults"));
         assert!(stderr.contains("warning: failed to"));
+    }
+
+    #[test]
+    fn workspace_load_warnings_reach_stderr()
+    {
+        // Arrange: a manifest key that only a later version knows
+        let tmp = tempfile::tempdir().unwrap();
+        root_only_vmr(tmp.path(), &[]);
+        fs::write(tmp.path().join(".gitvmr"), "version = 2\n").unwrap();
+        let mut stderr = Vec::new();
+
+        // Act
+        let result = run_status(
+            tmp.path(),
+            tmp.path().join("state.toml"),
+            &mut stderr,
+            |_, _, _| (),
+            |_, _| None
+        );
+
+        // Assert
+        assert!(result.is_ok());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "warning: ignoring unknown key 'version' in .gitvmr\n"
+        );
     }
 }

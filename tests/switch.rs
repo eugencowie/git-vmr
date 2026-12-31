@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    git, git_command, git_output, git_vmr, init_repo, init_vmr, write_commit
+    declare, git, git_command, git_output, git_vmr, init_repo, init_vmr,
+    write_commit
 };
 use predicates::prelude::*;
 use std::fs;
@@ -77,11 +78,12 @@ fn current_branch(path: &Path) -> String
 fn switch_shared_branch_across_multiple_child_repositories()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
     setup_repo_with_initial_commit(&frontend);
+    create_branch(tmp.path(), "feature/auth");
     create_branch(&backend, "feature/auth");
     create_branch(&frontend, "feature/auth");
 
@@ -96,6 +98,7 @@ fn switch_shared_branch_across_multiple_child_repositories()
         )
         .stderr(predicate::str::is_empty());
 
+    assert_eq!(current_branch(tmp.path()), "feature/auth");
     assert_eq!(current_branch(&backend), "feature/auth");
     assert_eq!(current_branch(&frontend), "feature/auth");
 }
@@ -104,7 +107,7 @@ fn switch_shared_branch_across_multiple_child_repositories()
 fn switch_normalizes_behind_counts_before_grouping_success_output()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_behind_upstream(
@@ -119,6 +122,7 @@ fn switch_normalizes_behind_counts_before_grouping_success_output()
         &tmp.path().join("seeds/frontend"),
         6
     );
+    create_branch(tmp.path(), "develop");
 
     let assert = git_vmr()
         .current_dir(tmp.path())
@@ -136,7 +140,10 @@ fn switch_normalizes_behind_counts_before_grouping_success_output()
         ),
         1
     );
-    assert!(!stdout.contains("(backend, frontend)"));
+    assert!(stdout.contains(
+        "Your branch is behind 'origin/develop', and can be fast-forwarded. \
+         (backend, frontend)"
+    ));
     assert!(!stdout.contains("by 20 commits"));
     assert!(!stdout.contains("by 6 commits"));
     assert_eq!(current_branch(&backend), "develop");
@@ -144,24 +151,33 @@ fn switch_normalizes_behind_counts_before_grouping_success_output()
 }
 
 #[test]
-fn switch_skips_non_git_children_and_empty_vmrs_succeed_quietly()
+fn switch_skips_non_git_children_and_empty_vmr_switches_root()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
+    create_branch(tmp.path(), "feature/auth");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "feature/auth"])
         .assert()
         .success()
-        .stdout(predicate::str::is_empty())
+        .stdout(predicate::str::diff("Switched to branch 'feature/auth'\n"))
         .stderr(predicate::str::is_empty());
 
+    // Arrange
+    git(tmp.path(), ["switch", "master"]);
     let backend = tmp.path().join("backend");
     setup_repo_with_initial_commit(&backend);
     create_branch(&backend, "feature/auth");
+    declare(tmp.path(), &["backend"]);
+    git(tmp.path(), ["commit", "--quiet", "--all", "-m", "Declare backend"]);
+    git(tmp.path(), ["branch", "--force", "feature/auth"]);
 
+    // Act
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "feature/auth"])
@@ -174,6 +190,7 @@ fn switch_skips_non_git_children_and_empty_vmrs_succeed_quietly()
         )
         .stderr(predicate::str::is_empty());
 
+    // Assert
     assert_eq!(current_branch(&backend), "feature/auth");
 }
 
@@ -181,13 +198,14 @@ fn switch_skips_non_git_children_and_empty_vmrs_succeed_quietly()
 fn switch_missing_branch_fails_only_that_repository_and_still_attempts_others()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend", "tools"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     let tools = tmp.path().join("tools");
     setup_repo_with_initial_commit(&backend);
     setup_repo_with_initial_commit(&frontend);
     setup_repo_with_initial_commit(&tools);
+    create_branch(tmp.path(), "feature/auth");
     create_branch(&backend, "feature/auth");
     create_branch(&tools, "feature/auth");
 
@@ -214,7 +232,7 @@ fn switch_missing_branch_fails_only_that_repository_and_still_attempts_others()
 fn switch_successes_are_not_rolled_back_after_later_failure()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
@@ -230,7 +248,7 @@ fn switch_successes_are_not_rolled_back_after_later_failure()
             "Switched to branch 'feature/auth' (backend)"
         ))
         .stderr(predicate::str::contains(
-            "fatal: invalid reference: feature/auth (frontend)"
+            "fatal: invalid reference: feature/auth (., frontend)"
         ));
 
     assert_eq!(current_branch(&backend), "feature/auth");
@@ -241,7 +259,7 @@ fn switch_successes_are_not_rolled_back_after_later_failure()
 fn switch_reports_multiple_failures_in_repository_name_order()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["alpha", "has-branch", "zeta"]);
     let alpha = tmp.path().join("alpha");
     let has_branch = tmp.path().join("has-branch");
     let zeta = tmp.path().join("zeta");
@@ -256,7 +274,7 @@ fn switch_reports_multiple_failures_in_repository_name_order()
         .assert()
         .failure()
         .stderr(predicate::str::starts_with(
-            "fatal: invalid reference: feature/auth (alpha, zeta)\n"
+            "fatal: invalid reference: feature/auth (., alpha, zeta)\n"
         ));
 }
 
@@ -264,7 +282,7 @@ fn switch_reports_multiple_failures_in_repository_name_order()
 fn switch_dirty_worktree_protection_is_delegated_to_git()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend"]);
     let backend = tmp.path().join("backend");
     setup_repo_with_initial_commit(&backend);
     git(&backend, ["checkout", "-b", "feature/auth"]);
@@ -290,11 +308,12 @@ fn switch_dirty_worktree_protection_is_delegated_to_git()
 fn switch_uses_nested_working_dir_and_global_c_option_for_discovery()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
     setup_repo_with_initial_commit(&frontend);
+    create_branch(tmp.path(), "feature/auth");
     create_branch(&backend, "feature/auth");
     create_branch(&frontend, "feature/auth");
 
@@ -309,6 +328,7 @@ fn switch_uses_nested_working_dir_and_global_c_option_for_discovery()
         )
         .stderr(predicate::str::is_empty());
 
+    git(tmp.path(), ["switch", "master"]);
     git(&backend, ["switch", "master"]);
     git(&frontend, ["switch", "master"]);
 
@@ -333,7 +353,7 @@ fn switch_create_shared_branch_across_multiple_child_repositories_deduplicates_s
 
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
@@ -358,7 +378,7 @@ fn switch_create_shared_branch_across_multiple_child_repositories_deduplicates_s
 fn switch_create_short_form_creates_and_switches()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend"]);
     let backend = tmp.path().join("backend");
     setup_repo_with_initial_commit(&backend);
 
@@ -377,23 +397,32 @@ fn switch_create_short_form_creates_and_switches()
 }
 
 #[test]
-fn switch_create_skips_non_git_children_and_empty_vmrs_succeed_quietly()
+fn switch_create_skips_non_git_children_and_empty_vmr_creates_in_root()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &[]);
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
 
+    // Act + Assert
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "--create", "feature/auth"])
         .assert()
         .success()
-        .stdout(predicate::str::is_empty())
+        .stdout(predicate::str::diff(
+            "Switched to a new branch 'feature/auth'\n"
+        ))
         .stderr(predicate::str::is_empty());
 
+    // Arrange
+    git(tmp.path(), ["switch", "master"]);
+    git(tmp.path(), ["branch", "-D", "feature/auth"]);
     let backend = tmp.path().join("backend");
     setup_repo_with_initial_commit(&backend);
+    declare(tmp.path(), &["backend"]);
 
+    // Act
     git_vmr()
         .current_dir(tmp.path())
         .args(["switch", "--create", "feature/auth"])
@@ -406,6 +435,7 @@ fn switch_create_skips_non_git_children_and_empty_vmrs_succeed_quietly()
         )
         .stderr(predicate::str::is_empty());
 
+    // Assert
     assert_eq!(current_branch(&backend), "feature/auth");
 }
 
@@ -414,7 +444,7 @@ fn switch_create_existing_branch_fails_only_that_repository_and_still_attempts_o
 
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend", "tools"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     let tools = tmp.path().join("tools");
@@ -446,7 +476,7 @@ fn switch_create_existing_branch_fails_only_that_repository_and_still_attempts_o
 fn switch_create_successes_are_not_rolled_back_after_failure()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
@@ -473,7 +503,7 @@ fn switch_create_successes_are_not_rolled_back_after_failure()
 fn switch_create_reports_multiple_failures_in_repository_name_order()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["alpha", "clean", "zeta"]);
     let alpha = tmp.path().join("alpha");
     let clean = tmp.path().join("clean");
     let zeta = tmp.path().join("zeta");
@@ -494,4 +524,103 @@ fn switch_create_reports_multiple_failures_in_repository_name_order()
 
     assert_eq!(current_branch(&alpha), "master");
     assert_eq!(current_branch(&zeta), "master");
+}
+
+#[test]
+fn switch_runs_in_the_child_repos_the_target_branch_declares()
+{
+    // Arrange: only `feature` declares `api`, and only `master` `old`
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["backend", "old"]);
+    for name in ["api", "backend", "old"]
+    {
+        let repo = tmp.path().join(name);
+        setup_repo_with_initial_commit(&repo);
+        create_branch(&repo, "feature");
+    }
+    git(tmp.path(), ["switch", "--quiet", "--create", "feature"]);
+    declare(tmp.path(), &["api", "backend", "missing"]);
+    git(tmp.path(), ["commit", "--quiet", "--all", "-m", "Change repos"]);
+    git(tmp.path(), ["switch", "--quiet", "master"]);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["switch", "feature"])
+        .assert()
+        .success()
+        .stdout("Switched to branch 'feature'\n")
+        .stderr(
+            "warning: 'missing' declared in .gitvmr but not cloned; run 'git \
+             vmr clone' to clone them\n"
+        );
+
+    // Assert
+    assert_eq!(current_branch(tmp.path()), "feature");
+    assert_eq!(current_branch(&tmp.path().join("api")), "feature");
+    assert_eq!(current_branch(&tmp.path().join("backend")), "feature");
+    assert_eq!(current_branch(&tmp.path().join("old")), "master");
+}
+
+#[test]
+fn switch_to_a_branch_without_a_manifest_stops_after_the_root_repo()
+{
+    // Arrange
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &["backend"]);
+    let backend = tmp.path().join("backend");
+    setup_repo_with_initial_commit(&backend);
+    create_branch(&backend, "bare");
+    git(tmp.path(), ["switch", "--quiet", "--create", "bare"]);
+    git(tmp.path(), ["rm", "--quiet", ".gitvmr"]);
+    git(tmp.path(), ["commit", "--quiet", "-m", "No manifest"]);
+    git(tmp.path(), ["switch", "--quiet", "master"]);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["switch", "bare"])
+        .assert()
+        .failure()
+        .stdout("Switched to branch 'bare'\n")
+        .stderr(
+            "fatal: the root repo now has no .gitvmr manifest\n\
+             no child repo was changed\n\
+             hint: use 'git switch -' in the root repo to go back\n"
+        );
+
+    // Assert
+    assert_eq!(current_branch(tmp.path()), "bare");
+    assert_eq!(current_branch(&backend), "master");
+}
+
+#[test]
+fn switch_never_overwrites_files_in_a_child_repo_with_the_root_repos()
+{
+    // Arrange: on `old`, the root repo tracks files where `backend` is now
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &[]);
+    git(tmp.path(), ["switch", "--quiet", "--create", "old"]);
+    write_commit(tmp.path(), "backend/README.md", "old\n", "Track backend");
+    git(tmp.path(), ["switch", "--quiet", "master"]);
+    declare(tmp.path(), &["backend"]);
+    git(tmp.path(), ["commit", "--quiet", "--all", "-m", "Declare backend"]);
+    let backend = tmp.path().join("backend");
+    setup_repo_with_initial_commit(&backend);
+    fs::write(backend.join("README.md"), "uncommitted\n")
+        .expect("failed to write file");
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["switch", "old"])
+        .assert()
+        .failure();
+
+    // Assert
+    assert_eq!(current_branch(tmp.path()), "master");
+    assert_eq!(
+        fs::read_to_string(backend.join("README.md")).unwrap(),
+        "uncommitted\n"
+    );
 }

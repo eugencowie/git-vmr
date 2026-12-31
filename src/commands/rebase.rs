@@ -9,8 +9,10 @@ pub fn run(
     args: &RebaseArgs
 ) -> Result<Rendered>
 {
-    // Rebase in each child repository
-    workspace.run(|git, repo| git.rebase(repo, args))
+    // Rebase in each member repo
+    workspace.run_root_first("git reset --keep ORIG_HEAD", |git, repo| {
+        git.rebase(repo, args)
+    })
 }
 
 use crate::git::report::{
@@ -32,8 +34,8 @@ impl Git
 {
     fn rebase(&self, repo: &Repo, args: &RebaseArgs) -> GitCommandResult
     {
-        let output =
-            self.output(&repo.path, ["rebase", args.upstream.as_str()])?;
+        let output = self
+            .output(&repo.absolute_path, ["rebase", args.upstream.as_str()])?;
 
         command_result(
             repo,

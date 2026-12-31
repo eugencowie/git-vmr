@@ -9,9 +9,11 @@ pub fn run(
     args: &CommitArgs
 ) -> Result<Rendered>
 {
-    // Filter child repositories without staged changes
+    // Filter member repos without staged changes
     let dirty_repos = workspace
-        .map(|git, repo| Ok(git.is_dirty(&repo.path)?.then(|| repo.clone())))?
+        .map(|git, repo| {
+            Ok(git.is_dirty(&repo.absolute_path)?.then(|| repo.clone()))
+        })?
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
@@ -47,7 +49,7 @@ impl Git
     fn commit(&self, repo: &Repo, args: &CommitArgs) -> GitCommandResult
     {
         let output =
-            self.output(&repo.path, ["commit", "-m", &args.message])?;
+            self.output(&repo.absolute_path, ["commit", "-m", &args.message])?;
 
         command_result(
             repo,
@@ -101,7 +103,7 @@ mod tests
         let fake =
             ScriptedFake::new().on(["diff", "--cached", "--quiet"], 0, "", "");
         let git = Git::with(fake);
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let err = run(&workspace, &cli_context(tmp.path()), &CommitArgs {
@@ -117,7 +119,7 @@ mod tests
     }
 
     #[test]
-    fn commits_in_dirty_child_repos()
+    fn commits_in_dirty_member_repos()
     {
         // Arrange
         let tmp = vmr_fixture();
@@ -127,7 +129,7 @@ mod tests
                 .on(["commit", "-m", "message"], 0, "committed", "")
         );
         let git = Git::with(Arc::clone(&fake));
-        let workspace = Workspace::find(&git, tmp.path()).unwrap();
+        let workspace = Workspace::open(&git, tmp.path()).unwrap();
 
         // Act
         let result = run(&workspace, &cli_context(tmp.path()), &CommitArgs {
@@ -146,6 +148,7 @@ mod tests
             .collect::<Vec<_>>();
         commits.sort();
         assert_eq!(commits, vec![
+            tmp.path().to_path_buf(),
             tmp.path().join("backend"),
             tmp.path().join("frontend")
         ]);

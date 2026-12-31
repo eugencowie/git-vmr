@@ -5,7 +5,7 @@ use crate::render::{Rendered, SuffixPolicy, repo_list_suffix};
 use crate::workspace::Workspace;
 use anyhow::Result;
 use clap::ArgAction;
-use roots::WorktreeRoots;
+use roots::{BranchFate, RemoveOptions, WorktreeRoots};
 use std::path::Path;
 
 #[derive(clap::Subcommand)]
@@ -95,42 +95,51 @@ pub fn run(
 
 fn list(workspace: &Workspace) -> Result<Rendered>
 {
-    let repo_names = workspace
-        .repos()
-        .iter()
-        .map(|repo| repo.name.clone())
-        .collect::<Vec<_>>();
-
-    let groups = WorktreeRoots::new(workspace).list()?;
-
-    Ok(render(groups, &repo_names).into())
+    // Render the worktree roots, with a suffix for heads that some repos lack
+    let roots = WorktreeRoots::find(workspace)?;
+    Ok(render(roots.list()?, roots.repo_count()).into())
 }
 
 fn add(workspace: &Workspace, args: &WorktreeAddArgs) -> Result<Rendered>
 {
+    // Materialize a worktree root at the target
     let target = workspace.target(&args.path);
-    WorktreeRoots::new(workspace)
-        .add(&target, args.branch.as_deref(), args.commit_ish.as_deref())?
-        .into_rendered()
+    WorktreeRoots::find(workspace)?.add(
+        &target,
+        args.branch.as_deref(),
+        args.commit_ish.as_deref()
+    )
 }
 
 fn remove(workspace: &Workspace, args: &WorktreeRemoveArgs)
 -> Result<Rendered>
 {
+    // Choose what becomes of the branches
+    let branches = if args.force_delete
+    {
+        BranchFate::ForceDelete
+    }
+    else if args.delete
+    {
+        BranchFate::Delete
+    }
+    else
+    {
+        BranchFate::Keep
+    };
+
+    // Remove the worktree root
     let target = workspace.target(&args.path);
-    WorktreeRoots::new(workspace)
-        .remove(&target, args.force, args.delete, args.force_delete)?
-        .into_rendered()
+    WorktreeRoots::find(workspace)?
+        .remove(&target, &RemoveOptions { force: args.force, branches })
 }
 
 fn mv(workspace: &Workspace, args: &WorktreeMoveArgs) -> Result<Rendered>
 {
+    // Move the worktree root
     let source = workspace.target(&args.path);
     let destination = workspace.target(&args.new_path);
-
-    WorktreeRoots::new(workspace)
-        .move_root(&source, &destination, args.force)?
-        .into_rendered()
+    WorktreeRoots::find(workspace)?.move_root(&source, &destination, args.force)
 }
 
 use crate::git::{self, Head};
@@ -142,14 +151,14 @@ use std::path::PathBuf;
 /// by state with a repo-list suffix when a state is not shared by all repos.
 fn render(
     groups: BTreeMap<PathBuf, Vec<WorktreeRootEntry>>,
-    repo_names: &[String]
+    repo_count: usize
 ) -> String
 {
     let mut output = String::new();
 
     for (root, entries) in groups
     {
-        render_group(&mut output, &root, entries, repo_names);
+        render_group(&mut output, &root, entries, repo_count);
     }
 
     output
@@ -159,7 +168,7 @@ fn render_group(
     output: &mut String,
     root: &Path,
     entries: Vec<WorktreeRootEntry>,
-    repo_names: &[String]
+    repo_count: usize
 )
 {
     let mut head_groups: BTreeMap<Head, Vec<String>> = BTreeMap::new();
@@ -175,7 +184,7 @@ fn render_group(
         repos.sort();
         let repos = repos.iter().map(String::as_str).collect::<Vec<_>>();
         let suffix =
-            repo_list_suffix(&repos, repo_names.len(), SuffixPolicy::Truncated);
+            repo_list_suffix(&repos, repo_count, SuffixPolicy::Truncated);
 
         lines.push(format!("{}{}", render_head(&head), suffix));
     }
@@ -215,7 +224,7 @@ mod render_tests
     #[test]
     fn renders_empty_output_for_no_worktrees()
     {
-        assert_eq!(render(BTreeMap::new(), &[]), "");
+        assert_eq!(render(BTreeMap::new(), 0), "");
     }
 
     #[test]
@@ -225,9 +234,8 @@ mod render_tests
             branch_entry("frontend", "release"),
             branch_entry("backend", "release"),
         ])]);
-        let repo_names = vec!["backend".to_owned(), "frontend".to_owned()];
 
-        assert_eq!(render(groups, &repo_names), "../release [release]\n");
+        assert_eq!(render(groups, 2), "../release [release]\n");
     }
 
     #[test]
@@ -243,13 +251,9 @@ mod render_tests
             branch_entry("alpha", "alpha"),
             branch_entry("bravo", "alpha"),
         ])]);
-        let repo_names = [
-            "alpha", "backend", "bravo", "charlie", "frontend", "tools", "zeta"
-        ]
-        .map(str::to_owned);
 
         assert_eq!(
-            render(groups, &repo_names),
+            render(groups, 7),
             concat!(
                 "../feature\n",
                 "  [alpha] \x1b[90m(alpha, bravo, charlie, +1)\x1b[0m\n",

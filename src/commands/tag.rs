@@ -13,11 +13,11 @@ pub fn run(
     {
         TagAction::List => tags(workspace),
 
-        // Create tag in each child repository
+        // Create tag in each member repo
         TagAction::Create(tag_name) =>
             workspace.run(|git, repo| git.tag(repo, tag_name)),
 
-        // Delete tag in each child repository
+        // Delete tag in each member repo
         TagAction::Delete(tag_name) =>
             workspace.run(|git, repo| git.delete_tag(repo, tag_name)),
     }
@@ -25,7 +25,7 @@ pub fn run(
 
 fn tags(workspace: &Workspace) -> Result<Rendered>
 {
-    // Collect tag information from child repositories, in repo order
+    // Collect tag information from member repos, in repo order
     let tags = workspace
         .map(|git, repo| git.tags(repo))?
         .into_iter()
@@ -83,7 +83,7 @@ impl Git
     fn tags(&self, repo: &Repo) -> Result<Option<(String, Vec<String>)>>
     {
         let tags_output = self
-            .stdout(&repo.path, [
+            .stdout(&repo.absolute_path, [
                 "for-each-ref",
                 "--format=%(refname:short)",
                 "refs/tags"
@@ -91,7 +91,7 @@ impl Git
             .with_context(|| {
                 format!(
                     "fatal: failed to read tag information for '{}'",
-                    repo.path.display()
+                    repo.absolute_path.display()
                 )
             })?;
         let tags = String::from_utf8_lossy(&tags_output)
@@ -99,12 +99,12 @@ impl Git
             .map(str::to_owned)
             .collect::<Vec<_>>();
 
-        Ok(Some((repo.name.clone(), tags)))
+        Ok(Some((repo.path.clone(), tags)))
     }
 
     fn tag(&self, repo: &Repo, tag_name: &str) -> GitCommandResult
     {
-        let output = self.output(&repo.path, ["tag", tag_name])?;
+        let output = self.output(&repo.absolute_path, ["tag", tag_name])?;
 
         command_result(
             repo,
@@ -116,7 +116,8 @@ impl Git
 
     fn delete_tag(&self, repo: &Repo, tag_name: &str) -> GitCommandResult
     {
-        let output = self.output(&repo.path, ["tag", "-d", tag_name])?;
+        let output =
+            self.output(&repo.absolute_path, ["tag", "-d", tag_name])?;
 
         command_result(
             repo,
@@ -132,7 +133,7 @@ impl Git
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Renders the tag list grouped across child repos, in tag name order.
+/// Renders the tag list grouped across member repos, in tag name order.
 fn render(repos: &[(String, Vec<String>)]) -> String
 {
     let mut output = String::new();

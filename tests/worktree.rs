@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    TestVmr, commit_file, git, git_command, git_vmr, init_repo, write_commit
+    TestVmr, commit_file, declare, git, git_command, git_output, git_vmr,
+    init_repo, init_vmr, shown_dir, write_commit
 };
 use predicates::prelude::*;
 use std::fs;
@@ -78,6 +79,24 @@ fn add_worktrees(vmr: &Path)
         .args(["worktree", "add", "../wt"])
         .assert()
         .success();
+}
+
+/// Asserts that `root` is a VMR root whose repos all work: git finds each one
+/// where it is, on a branch, and git-vmr covers them together.
+fn assert_worktree_root(root: &Path, children: &[&str])
+{
+    for path in children.iter().map(|child| root.join(child))
+    {
+        assert_eq!(git_output(&path, ["rev-parse", "--show-prefix"]), "");
+        assert!(!current_branch(&path).is_empty());
+    }
+    git_vmr()
+        .current_dir(root)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to commit"))
+        .stderr(predicate::str::is_empty());
 }
 
 #[test]
@@ -199,17 +218,11 @@ fn worktree_list_omits_unmarked_and_arbitrary_child_worktrees()
 #[test]
 fn worktree_list_reports_mixed_detached_partial_and_sorted_output()
 {
+    // Arrange
     let fixture = TestVmr::with_repos(&["alpha", "tools", "zeta"]);
     let vmr = fixture.path();
-    fs::create_dir(fixture.sibling("alpha-wt"))
-        .expect("failed to create alpha wt dir");
-    fs::write(fixture.sibling("alpha-wt/.gitvmr"), "")
-        .expect("failed to write marker");
-    fs::create_dir(fixture.sibling("zeta-wt"))
-        .expect("failed to create zeta wt dir");
-    fs::write(fixture.sibling("zeta-wt/.gitvmr"), "")
-        .expect("failed to write marker");
-
+    git(vmr, ["worktree", "add", "../alpha-wt"]);
+    git(vmr, ["worktree", "add", "../zeta-wt"]);
     git(&vmr.join("zeta"), ["worktree", "add", "../../zeta-wt/zeta"]);
     git(&vmr.join("alpha"), ["worktree", "add", "../../zeta-wt/alpha"]);
     git(&vmr.join("tools"), ["worktree", "add", "../../alpha-wt/tools"]);
@@ -217,6 +230,7 @@ fn worktree_list_reports_mixed_detached_partial_and_sorted_output()
     git(&fixture.sibling("zeta-wt/zeta"), ["checkout", "--detach"]);
     let zeta_head = head_short(&fixture.sibling("zeta-wt/zeta"));
 
+    // Act + Assert
     git_vmr()
         .current_dir(vmr)
         .args(["worktree", "list"])
@@ -228,10 +242,12 @@ fn worktree_list_reports_mixed_detached_partial_and_sorted_output()
 
             count_occurrences(stdout, &alpha_wt) == 1
                 && count_occurrences(stdout, &zeta_wt) == 1
-                && stdout.contains(&format!("{alpha_wt} [tools] (tools)"))
-                && stdout.contains("  [alpha-topic] (alpha)")
+                && stdout.contains("[alpha-wt] (.)")
+                && stdout.contains("[tools] (tools)")
+                && stdout.contains("[zeta-wt] (.)")
+                && stdout.contains("[alpha-topic] (alpha)")
                 && stdout
-                    .contains(&format!("  {zeta_head} (detached HEAD) (zeta)"))
+                    .contains(&format!("{zeta_head} (detached HEAD) (zeta)"))
         }))
         .stderr(predicate::str::is_empty());
 }
@@ -270,7 +286,7 @@ fn worktree_add_creates_child_worktrees_on_inferred_branch()
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
     init_repo(&backend);
@@ -302,6 +318,7 @@ fn worktree_add_checks_out_existing_local_inferred_branch()
     let vmr = fixture.path();
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
+    git(vmr, ["branch", "wt"]);
     git(&backend, ["branch", "wt"]);
     git(&frontend, ["branch", "wt"]);
     write_commit(&backend, "after-wt.txt", "backend\n", "after-wt.txt");
@@ -347,7 +364,7 @@ fn worktree_add_mixes_existing_and_created_inferred_branch()
                 "Preparing worktree (checking out 'wt') (backend)"
             )
             .and(predicate::str::contains(
-                "Preparing worktree (new branch 'wt') (frontend)"
+                "Preparing worktree (new branch 'wt') (., frontend)"
             ))
         )
         .stderr(predicate::str::is_empty());
@@ -364,7 +381,7 @@ fn worktree_add_explicit_branch_creates_child_worktrees_on_requested_branch()
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
     init_repo(&backend);
@@ -400,6 +417,7 @@ fn worktree_add_explicit_branch_uses_commit_ish_as_start_point()
     let vmr = fixture.path();
     let backend = fixture.repo("backend");
     let frontend = fixture.repo("frontend");
+    git(vmr, ["branch", "main"]);
     git(&backend, ["branch", "main"]);
     git(&frontend, ["branch", "main"]);
     write_commit(&backend, "after-main.txt", "backend\n", "after-main.txt");
@@ -432,7 +450,7 @@ fn worktree_add_skips_non_git_child_directories()
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend"]);
     fs::create_dir(vmr.join("docs")).expect("failed to create docs dir");
     let backend = vmr.join("backend");
     init_repo(&backend);
@@ -460,7 +478,7 @@ fn worktree_add_explicit_branch_creation_failures_are_reported_per_repository()
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
     init_repo(&backend);
@@ -475,15 +493,13 @@ fn worktree_add_explicit_branch_creation_failures_are_reported_per_repository()
         .args(["worktree", "add", "-b", "feature/auth", "../wt"])
         .assert()
         .failure()
-        .stdout(predicate::str::is_empty())
-        .stderr(
-            predicate::str::contains(
-                "fatal: a branch named 'feature/auth' already exists"
-            )
-            .and(predicate::str::contains("(backend, frontend)").not())
-            .and(predicate::str::contains("(backend)").not())
-            .and(predicate::str::contains("(frontend)").not())
-        );
+        .stdout(predicate::str::contains(
+            "Preparing worktree (new branch 'feature/auth') (.)"
+        ))
+        .stderr(predicate::str::contains(
+            "fatal: a branch named 'feature/auth' already exists \
+                 (backend, frontend)"
+        ));
 
     assert!(!tmp.path().join("wt/backend").exists());
     assert!(!tmp.path().join("wt/frontend").exists());
@@ -504,10 +520,12 @@ fn worktree_add_existing_inferred_branch_checked_out_elsewhere_fails()
         .args(["worktree", "add", "../wt"])
         .assert()
         .failure()
-        .stdout(predicate::str::is_empty())
+        .stdout(predicate::str::contains(
+            "Preparing worktree (new branch 'wt') (.)"
+        ))
         .stderr(
             predicate::str::contains("fatal: 'wt' is already used by worktree")
-                .and(predicate::str::contains("(backend)").not())
+                .and(predicate::str::contains("(backend)"))
         );
 
     assert!(!fixture.sibling("wt/backend").exists());
@@ -528,7 +546,7 @@ fn worktree_add_bad_inferred_branch_ref_does_not_skip_remaining_repos()
         .failure()
         .stdout(predicate::str::contains("frontend"))
         .stderr(
-            predicate::str::contains("failed to check branch 'wt'")
+            predicate::str::contains("failed to check 'refs/heads/wt'")
                 .and(predicate::str::contains("backend"))
         );
 
@@ -544,7 +562,7 @@ fn worktree_add_explicit_checked_out_branch_fails_without_creating_inferred_bran
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
     init_repo(&backend);
@@ -562,21 +580,22 @@ fn worktree_add_explicit_checked_out_branch_fails_without_creating_inferred_bran
             predicate::str::contains(
                 "fatal: 'master' is already used by worktree"
             )
-            .and(predicate::str::contains("(backend)"))
-            .and(predicate::str::contains("(frontend)"))
+            .and(predicate::str::contains("(.)"))
         );
 
+    assert!(!tmp.path().join("wt").exists());
     assert!(!branch_exists(&backend, "wt"));
     assert!(!branch_exists(&frontend, "wt"));
 }
 
 #[test]
-fn worktree_add_invalid_explicit_commit_ish_groups_failures()
+fn worktree_add_leaves_child_repos_alone_when_the_root_repo_fails()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
     init_repo(&backend);
@@ -584,19 +603,17 @@ fn worktree_add_invalid_explicit_commit_ish_groups_failures()
     commit_file(&backend, "README.md");
     commit_file(&frontend, "README.md");
 
+    // Act
     git_vmr()
         .current_dir(&vmr)
         .args(["worktree", "add", "../wt", "new"])
         .assert()
         .failure()
         .stdout(predicate::str::is_empty())
-        .stderr(
-            predicate::str::contains("fatal: invalid reference: new")
-                .and(predicate::str::contains("(backend, frontend)").not())
-                .and(predicate::str::contains("(backend)").not())
-                .and(predicate::str::contains("(frontend)").not())
-        );
+        .stderr(predicate::str::contains("fatal: invalid reference: new (.)"));
 
+    // Assert
+    assert!(!tmp.path().join("wt").exists());
     assert!(!branch_exists(&backend, "wt"));
     assert!(!branch_exists(&frontend, "wt"));
 }
@@ -607,7 +624,7 @@ fn worktree_add_best_effort_keeps_successful_child_worktrees()
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend", "frontend", "tools"]);
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
     let tools = vmr.join("tools");
@@ -641,22 +658,25 @@ fn worktree_add_best_effort_keeps_successful_child_worktrees()
 }
 
 #[test]
-fn worktree_add_marker_enables_vmr_discovery_from_child_worktree()
+fn worktree_add_makes_a_vmr_root_that_commands_find_from_a_child_worktree()
 {
+    // Arrange
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend"]);
     let backend = vmr.join("backend");
     init_repo(&backend);
     commit_file(&backend, "README.md");
 
+    // Act
     git_vmr()
         .current_dir(&vmr)
         .args(["worktree", "add", "../wt"])
         .assert()
         .success();
 
+    // Assert
     assert!(tmp.path().join("wt/.gitvmr").exists());
     git_vmr()
         .current_dir(tmp.path().join("wt/backend"))
@@ -673,7 +693,7 @@ fn worktree_add_uses_nested_working_dir_and_global_c_for_relative_target()
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["backend", "frontend"]);
     let backend = vmr.join("backend");
     let frontend = vmr.join("frontend");
     init_repo(&backend);
@@ -707,7 +727,7 @@ fn worktree_add_reports_failures_in_repository_name_order()
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let vmr = tmp.path().join("vmr");
     fs::create_dir(&vmr).expect("failed to create vmr dir");
-    fs::create_dir(vmr.join(".gitvmr")).expect("failed to create marker");
+    init_vmr(&vmr, &["alpha", "has-ref", "zeta"]);
     let alpha = vmr.join("alpha");
     let has_ref = vmr.join("has-ref");
     let zeta = vmr.join("zeta");
@@ -717,6 +737,7 @@ fn worktree_add_reports_failures_in_repository_name_order()
     commit_file(&alpha, "README.md");
     commit_file(&has_ref, "README.md");
     commit_file(&zeta, "README.md");
+    git(&vmr, ["branch", "new"]);
     git(&has_ref, ["branch", "new"]);
 
     git_vmr()
@@ -801,10 +822,11 @@ fn worktree_remove_dirty_child_fails_without_force_and_reports_repository()
         .stdout(predicate::str::is_empty())
         .stderr(
             predicate::str::contains("fatal:")
-                .and(predicate::str::contains("(backend)").not())
+                .and(predicate::str::contains("(backend)"))
         );
 
     assert!(fixture.sibling("wt/backend").exists());
+    assert!(fixture.sibling("wt/.gitvmr").exists());
 }
 
 #[test]
@@ -882,18 +904,21 @@ fn worktree_remove_best_effort_keeps_successful_removals()
 }
 
 #[test]
-fn worktree_remove_success_cleans_marker_and_empty_aggregate_directory()
+fn worktree_remove_removes_the_worktree_root_directory()
 {
+    // Arrange
     let fixture = TestVmr::with_repos(&["backend", "frontend"]);
     let vmr = fixture.path();
     add_worktrees(vmr);
 
+    // Act
     git_vmr()
         .current_dir(vmr)
         .args(["worktree", "remove", "../wt"])
         .assert()
         .success();
 
+    // Assert
     assert!(!fixture.sibling("wt/.gitvmr").exists());
     assert!(!fixture.sibling("wt").exists());
 }
@@ -915,6 +940,7 @@ fn worktree_remove_delete_removes_child_worktrees_and_branches()
 
     assert!(!fixture.sibling("wt/backend").exists());
     assert!(!fixture.sibling("wt/frontend").exists());
+    assert!(!branch_exists(vmr, "wt"));
     assert!(!branch_exists(&vmr.join("backend"), "wt"));
     assert!(!branch_exists(&vmr.join("frontend"), "wt"));
 }
@@ -1039,7 +1065,7 @@ fn worktree_remove_delete_skips_detached_child_worktree()
         .args(["worktree", "remove", "--delete", "../wt"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Deleted branch").not())
+        .stdout("Deleted branch wt (.)\n")
         .stderr(predicate::str::is_empty());
 
     assert!(!fixture.sibling("wt/backend").exists());
@@ -1059,7 +1085,7 @@ fn worktree_remove_force_delete_skips_detached_child_worktree()
         .args(["worktree", "remove", "-D", "../wt"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Deleted branch").not())
+        .stdout("Deleted branch wt (.)\n")
         .stderr(predicate::str::is_empty());
 
     assert!(!fixture.sibling("wt/backend").exists());
@@ -1130,11 +1156,10 @@ fn worktree_remove_delete_failure_cleans_worktree_root()
         .args(["worktree", "remove", "--delete", "../wt"])
         .assert()
         .failure()
-        .stdout(predicate::str::is_empty())
+        .stdout("Deleted branch wt (.)\n")
         .stderr(
-            // The failure covers every repo in scope: no suffix
             predicate::str::contains("branch 'wt'")
-                .and(predicate::str::contains("(backend)").not())
+                .and(predicate::str::contains("(backend)"))
         );
 
     assert!(!fixture.sibling("wt/backend").exists());
@@ -1161,11 +1186,10 @@ fn worktree_remove_force_delete_does_not_force_delete_unmerged_branch()
         .args(["worktree", "remove", "--force", "--delete", "../wt"])
         .assert()
         .failure()
-        .stdout(predicate::str::is_empty())
+        .stdout("Deleted branch wt (.)\n")
         .stderr(
-            // The failure covers every repo in scope: no suffix
             predicate::str::contains("branch 'wt'")
-                .and(predicate::str::contains("(backend)").not())
+                .and(predicate::str::contains("(backend)"))
         );
 
     assert!(!fixture.sibling("wt/backend").exists());
@@ -1198,25 +1222,28 @@ fn worktree_remove_delete_reports_branch_failures_in_repository_name_order()
         .args(["worktree", "remove", "--delete", "../wt"])
         .assert()
         .failure()
-        .stdout(predicate::str::contains("Deleted branch wt (mid)"))
+        .stdout(predicate::str::contains("Deleted branch wt (mid, .)"))
         .stderr(predicate::str::contains("(alpha, zeta)"));
 }
 
 #[test]
-fn worktree_remove_partial_failure_keeps_marker()
+fn worktree_remove_partial_failure_keeps_the_worktree_root()
 {
+    // Arrange
     let fixture = TestVmr::with_repos(&["backend", "frontend"]);
     let vmr = fixture.path();
     add_worktrees(vmr);
     fs::write(fixture.sibling("wt/backend/README.md"), "dirty\n")
         .expect("failed to dirty worktree");
 
+    // Act
     git_vmr()
         .current_dir(vmr)
         .args(["worktree", "remove", "../wt"])
         .assert()
         .failure();
 
+    // Assert
     assert!(fixture.sibling("wt/.gitvmr").exists());
     assert!(fixture.sibling("wt/backend").exists());
     assert!(!fixture.sibling("wt/frontend").exists());
@@ -1258,22 +1285,39 @@ fn worktree_remove_uses_nested_working_dir_and_global_c_for_relative_target()
 }
 
 #[test]
-fn worktree_remove_reports_failures_in_repository_name_order()
+fn worktree_remove_and_move_refuse_what_is_not_a_worktree_root()
 {
-    let fixture = TestVmr::with_repos(&["alpha", "zeta"]);
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
     let vmr = fixture.path();
+    git(&vmr.join("backend"), ["worktree", "add", "../../backend-only"]);
 
-    git_vmr()
-        .current_dir(vmr)
-        .args(["worktree", "remove", "../missing"])
-        .assert()
-        .failure()
-        .stdout(predicate::str::is_empty())
-        .stderr(
-            predicate::str::contains("(alpha)")
-                .and(predicate::str::contains("(zeta)"))
-                .and(predicate::str::starts_with("fatal:"))
-        );
+    for (target, message) in [
+        ("../missing", "is not a worktree root"),
+        ("../backend-only", "is not a worktree root"),
+        ("backend", "is not a worktree root"),
+        (".", "is the main VMR root")
+    ]
+    {
+        for args in [vec!["worktree", "remove", "-f", "-f", target], vec![
+            "worktree", "move", "-f", "-f", target, "../moved",
+        ]]
+        {
+            // Act + Assert
+            git_vmr()
+                .current_dir(vmr)
+                .args(args)
+                .assert()
+                .failure()
+                .stdout(predicate::str::is_empty())
+                .stderr(
+                    predicate::str::starts_with("fatal:")
+                        .and(predicate::str::contains(message))
+                );
+        }
+    }
+    assert!(fixture.sibling("backend-only/README.md").exists());
+    assert!(!fixture.sibling("moved").exists());
 }
 
 #[test]
@@ -1376,78 +1420,52 @@ fn worktree_move_force_moves_dirty_child()
 }
 
 #[test]
-fn worktree_move_best_effort_keeps_successful_moves()
+fn worktree_move_moves_nothing_when_a_child_worktree_is_locked()
 {
-    let fixture = TestVmr::with_repos(&["backend", "frontend", "tools"]);
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend", "frontend"]);
     let vmr = fixture.path();
     add_worktrees(vmr);
     git(&vmr.join("backend"), ["worktree", "lock", "../../wt/backend"]);
 
+    // Act + Assert
     git_vmr()
         .current_dir(vmr)
-        .args(["worktree", "move", "../wt", "../moved"])
+        .args(["worktree", "move", "-f", "../wt", "../moved"])
         .assert()
         .failure()
         .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains("(backend)"));
+        .stderr(predicate::str::contains("child worktree 'backend' is locked"));
+    assert!(fixture.sibling("wt/frontend").exists());
+    assert!(!fixture.sibling("moved").exists());
 
-    assert!(fixture.sibling("wt/backend").exists());
-    assert!(!fixture.sibling("wt/frontend").exists());
-    assert!(!fixture.sibling("wt/tools").exists());
-    assert!(fixture.sibling("moved/frontend").exists());
-    assert!(fixture.sibling("moved/tools").exists());
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "move", "-f", "-f", "../wt", "../moved"])
+        .assert()
+        .success();
+    assert_worktree_root(&fixture.sibling("moved"), &["backend", "frontend"]);
 }
 
 #[test]
-fn worktree_move_success_cleans_source_marker_and_empty_aggregate_directory()
+fn worktree_move_moves_the_worktree_root_directory()
 {
+    // Arrange
     let fixture = TestVmr::with_repos(&["backend", "frontend"]);
     let vmr = fixture.path();
     add_worktrees(vmr);
 
+    // Act
     git_vmr()
         .current_dir(vmr)
         .args(["worktree", "move", "../wt", "../moved"])
         .assert()
         .success();
 
+    // Assert
     assert!(!fixture.sibling("wt/.gitvmr").exists());
     assert!(!fixture.sibling("wt").exists());
-    assert!(fixture.sibling("moved/.gitvmr").exists());
-}
-
-#[test]
-fn worktree_move_partial_failure_keeps_source_and_destination_markers()
-{
-    let fixture = TestVmr::with_repos(&["backend", "frontend"]);
-    let vmr = fixture.path();
-    add_worktrees(vmr);
-    git(&vmr.join("backend"), ["worktree", "lock", "../../wt/backend"]);
-
-    git_vmr()
-        .current_dir(vmr)
-        .args(["worktree", "move", "../wt", "../moved"])
-        .assert()
-        .failure();
-
-    assert!(fixture.sibling("wt/.gitvmr").exists());
-    assert!(fixture.sibling("moved/.gitvmr").exists());
-    assert!(fixture.sibling("wt/backend").exists());
-    assert!(fixture.sibling("moved/frontend").exists());
-}
-
-#[test]
-fn worktree_move_total_failure_leaves_destination_marker()
-{
-    let fixture = TestVmr::with_repos(&["backend"]);
-    let vmr = fixture.path();
-
-    git_vmr()
-        .current_dir(vmr)
-        .args(["worktree", "move", "../wt", "../moved"])
-        .assert()
-        .failure();
-
     assert!(fixture.sibling("moved/.gitvmr").exists());
 }
 
@@ -1481,20 +1499,425 @@ fn worktree_move_uses_nested_working_dir_and_global_c_for_relative_paths()
 }
 
 #[test]
-fn worktree_move_reports_failures_in_repository_name_order()
+fn worktree_add_follows_the_manifest_it_checks_out()
 {
-    let fixture = TestVmr::with_repos(&["alpha", "zeta"]);
+    // Arrange: the branch moves one child repo, drops one and adds one
+    let fixture = TestVmr::with_repos(&["backend", "frontend"]);
     let vmr = fixture.path();
+    git(vmr, ["checkout", "--quiet", "-b", "other"]);
+    fs::write(
+        vmr.join(".gitvmr"),
+        "[repo.backend]\npath = \"server\"\n\n[repo.new]\npath = \"new\"\n"
+    )
+    .expect("failed to write manifest");
+    git(vmr, ["commit", "--quiet", "-am", "Change child repos"]);
+    git(vmr, ["checkout", "--quiet", "master"]);
 
+    // Act + Assert
     git_vmr()
         .current_dir(vmr)
-        .args(["worktree", "move", "../missing", "../moved"])
+        .args(["worktree", "add", "-b", "wt", "../wt", "other"])
         .assert()
         .failure()
-        .stdout(predicate::str::is_empty())
-        .stderr(
-            predicate::str::contains("(alpha)")
-                .and(predicate::str::contains("(zeta)"))
-                .and(predicate::str::starts_with("fatal:"))
+        .stderr(predicate::str::contains("invalid reference: other (server)"));
+    assert!(!fixture.sibling("wt/server").exists());
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "-D", "../wt"])
+        .assert()
+        .success();
+    git(vmr, ["branch", "wt", "other"]);
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "add", "../wt"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not cloned (new)"));
+    assert_eq!(current_branch(&fixture.sibling("wt/server")), "wt");
+    assert!(!fixture.sibling("wt/backend").exists());
+    assert!(!fixture.sibling("wt/frontend").exists());
+
+    // Act + Assert: a worktree of a repo that has moved is still found
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "-D", "../wt"])
+        .assert()
+        .stderr(predicate::str::contains("(server)").not());
+    assert!(!fixture.sibling("wt").exists());
+    assert!(!branch_exists(&vmr.join("backend"), "wt"));
+}
+
+#[test]
+fn worktree_add_fails_after_the_root_repo_without_a_manifest()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    git(vmr, ["checkout", "--quiet", "--orphan", "bare"]);
+    git(vmr, ["rm", "--quiet", "--cached", ".gitvmr"]);
+    git(vmr, ["commit", "--quiet", "-m", "No manifest"]);
+    git(vmr, ["checkout", "--quiet", "--force", "master"]);
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "add", "../bare"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("it has no .gitvmr manifest"));
+    assert!(fixture.sibling("bare").exists());
+    assert!(!fixture.sibling("bare/backend").exists());
+}
+
+#[test]
+fn worktree_commands_run_from_inside_a_worktree_root()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
+    add_worktrees(fixture.path());
+    let wt = fixture.sibling("wt");
+
+    // Act
+    git_vmr()
+        .current_dir(wt.join("backend"))
+        .args(["worktree", "add", "../../second"])
+        .assert()
+        .success();
+
+    // Assert
+    assert_worktree_root(&fixture.sibling("second"), &["backend"]);
+    git_vmr()
+        .current_dir(&wt)
+        .args(["worktree", "list"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "{} [second]\n{} [master]\n{} [wt]\n",
+            listed_path(&shown_dir(&fixture.sibling("second"))),
+            listed_path(&shown_dir(fixture.path())),
+            listed_path(&shown_dir(&wt))
+        ));
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(&wt)
+        .args(["worktree", "move", "../second", "../third"])
+        .assert()
+        .success();
+    assert_worktree_root(&fixture.sibling("third"), &["backend"]);
+    git_vmr()
+        .current_dir(&wt)
+        .args(["worktree", "remove", "../third"])
+        .assert()
+        .success();
+    assert!(!fixture.sibling("third").exists());
+}
+
+#[test]
+fn worktree_remove_refuses_a_dirty_worktree_root_before_removing_anything()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    fs::write(fixture.sibling("wt/notes.txt"), "notes\n")
+        .expect("failed to dirty worktree root");
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "../wt"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("use --force to delete it"));
+    assert!(fixture.sibling("wt/backend").exists());
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "--force", "../wt"])
+        .assert()
+        .success();
+    assert!(!fixture.sibling("wt").exists());
+}
+
+#[test]
+fn worktree_remove_refuses_a_locked_worktree_root_before_removing_anything()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    git(vmr, ["worktree", "lock", "../wt"]);
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "-f", "../wt"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is locked"));
+    assert!(fixture.sibling("wt/backend").exists());
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "-f", "-f", "../wt"])
+        .assert()
+        .success();
+    assert!(!fixture.sibling("wt").exists());
+}
+
+#[test]
+fn worktree_remove_refuses_to_delete_a_repo_of_its_own()
+{
+    // Arrange: git would delete an ignored repo along with the worktree root
+    let fixture = TestVmr::with_repos(&["backend", "frontend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    let clone = fixture.sibling("wt/frontend");
+    git(&vmr.join("frontend"), ["worktree", "remove", clone.to_str().unwrap()]);
+    init_repo(&clone);
+    commit_file(&clone, "only-copy.txt");
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "-f", "-f", "../wt"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is a repo of its own"));
+    assert!(clone.join("only-copy.txt").exists());
+    assert!(fixture.sibling("wt/backend").exists());
+}
+
+#[test]
+fn worktree_remove_and_move_refuse_a_root_holding_another()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "add", "../wt/inner"])
+        .assert()
+        .success();
+
+    for args in [vec!["remove", "-f", "../wt"], vec!["move", "../wt", "../new"]]
+    {
+        // Act + Assert
+        git_vmr()
+            .current_dir(vmr)
+            .arg("worktree")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "holds another worktree root, 'inner'"
+            ));
+    }
+    assert_worktree_root(&fixture.sibling("wt/inner"), &["backend"]);
+}
+
+#[test]
+fn worktree_remove_and_move_accept_a_missing_child_worktree()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend", "frontend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    fs::remove_dir_all(fixture.sibling("wt/backend"))
+        .expect("failed to delete child worktree");
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "move", "../wt", "../moved"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+    assert!(fixture.sibling("moved/frontend").exists());
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "../moved"])
+        .assert()
+        .success();
+    assert!(!fixture.sibling("moved").exists());
+}
+
+#[test]
+fn worktree_remove_accepts_a_missing_worktree_root()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    fs::remove_dir_all(fixture.sibling("wt"))
+        .expect("failed to delete worktree root");
+
+    // Act
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "remove", "-d", "../wt"])
+        .assert()
+        .success();
+
+    // Assert
+    for repo in [vmr, &vmr.join("backend")]
+    {
+        assert!(!branch_exists(repo, "wt"));
+        assert!(!git_output(repo, ["worktree", "list"]).contains("[wt]"));
+    }
+}
+
+#[test]
+fn worktree_move_moves_into_an_existing_directory()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    fs::create_dir(fixture.sibling("dir")).expect("failed to create dir");
+
+    // Act
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "move", "../wt", "../dir"])
+        .assert()
+        .success();
+
+    // Assert
+    assert_worktree_root(&fixture.sibling("dir/wt"), &["backend"]);
+}
+
+#[test]
+fn worktree_move_finishes_an_interrupted_move()
+{
+    // Arrange: the child worktrees' records still name the old location
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    git(vmr, ["worktree", "move", "../wt", "../moved"]);
+
+    // Act
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "move", "../wt", "../moved"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    // Assert
+    assert_worktree_root(&fixture.sibling("moved"), &["backend"]);
+    assert!(
+        !git_output(&vmr.join("backend"), ["worktree", "list"])
+            .contains("prunable")
+    );
+}
+
+#[test]
+fn add_all_leaves_out_a_worktree_root_inside_the_vmr()
+{
+    // Arrange
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "add", "inner"])
+        .assert()
+        .success();
+    let manifest = fs::read_to_string(vmr.join(".gitvmr")).unwrap();
+
+    // Act
+    git_vmr().current_dir(vmr).args(["add", "-A"]).assert().success();
+
+    // Assert
+    assert_eq!(fs::read_to_string(vmr.join(".gitvmr")).unwrap(), manifest);
+    assert_eq!(git_output(vmr, ["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn worktree_add_starts_from_the_worktree_root_it_runs_in()
+{
+    // Arrange: `wt` is ahead of the main root in every member repo
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    let wt = fixture.sibling("wt");
+    write_commit(&wt, "new.md", "new\n", "new");
+    write_commit(&wt.join("backend"), "new.md", "new\n", "new");
+
+    for args in [["worktree", "add", "../second"].as_slice(), &[
+        "worktree", "add", "-b", "third", "../third", "HEAD"
+    ]]
+    {
+        // Act
+        git_vmr().current_dir(&wt).args(args).assert().success();
+    }
+
+    // Assert
+    for root in ["second", "third"]
+    {
+        assert!(fixture.sibling(root).join("new.md").exists(), "{root}");
+        assert!(
+            fixture.sibling(root).join("backend/new.md").exists(),
+            "{root}"
         );
+    }
+}
+
+#[test]
+fn worktree_add_uses_a_repo_on_disk_that_only_the_target_declares()
+{
+    // Arrange: `api` is in the main root, but only `feature` declares it
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    init_repo(&vmr.join("api"));
+    commit_file(&vmr.join("api"), "README.md");
+    git(vmr, ["switch", "--quiet", "--create", "feature"]);
+    declare(vmr, &["api", "backend"]);
+    git(vmr, ["commit", "--quiet", "--all", "-m", "Declare api"]);
+    git(vmr, ["switch", "--quiet", "master"]);
+
+    // Act
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "add", "../feature"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not cloned").not());
+
+    // Assert
+    assert_worktree_root(&fixture.sibling("feature"), &["api", "backend"]);
+}
+
+#[test]
+fn worktree_move_finishes_an_interrupted_move_into_a_directory()
+{
+    // Arrange: the child worktrees' records still name the old location
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    fs::create_dir(fixture.sibling("dir")).expect("failed to create dir");
+    git(vmr, ["worktree", "move", "../wt", "../dir"]);
+
+    // Act
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "move", "../wt", "../dir"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    // Assert
+    assert_worktree_root(&fixture.sibling("dir/wt"), &["backend"]);
+    assert!(
+        !git_output(&vmr.join("backend"), ["worktree", "list"])
+            .contains("prunable")
+    );
 }

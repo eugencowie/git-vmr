@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    git, git_command, git_output, git_vmr, init_repo, init_vmr, write_commit
+    declare, git, git_command, git_output, git_vmr, init_repo, init_vmr,
+    write_commit
 };
 use predicates::prelude::*;
 use std::fs;
@@ -54,11 +55,12 @@ fn head(path: &Path) -> String
 fn rebase_clean_histories_across_multiple_child_repositories_succeeds_quietly()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
     setup_repo_with_initial_commit(&frontend);
+    create_rebasable_history(tmp.path(), "origin/main");
     create_rebasable_history(&backend, "origin/main");
     create_rebasable_history(&frontend, "origin/main");
 
@@ -70,6 +72,7 @@ fn rebase_clean_histories_across_multiple_child_repositories_succeeds_quietly()
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::is_empty());
 
+    assert!(head_contains(tmp.path(), "origin/main"));
     assert!(head_contains(&backend, "origin/main"));
     assert!(head_contains(&frontend, "origin/main"));
 }
@@ -78,7 +81,8 @@ fn rebase_clean_histories_across_multiple_child_repositories_succeeds_quietly()
 fn rebase_skips_non_git_children_and_empty_vmrs_succeed_quietly()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &[]);
+    create_rebasable_history(tmp.path(), "origin/main");
     fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
 
     git_vmr()
@@ -93,6 +97,8 @@ fn rebase_skips_non_git_children_and_empty_vmrs_succeed_quietly()
     setup_repo_with_initial_commit(&backend);
     create_rebasable_history(&backend, "origin/main");
 
+    declare(tmp.path(), &["backend"]);
+    git(tmp.path(), ["commit", "--quiet", "-am", "Declare backend"]);
     git_vmr()
         .current_dir(tmp.path())
         .args(["rebase", "origin/main"])
@@ -109,13 +115,14 @@ fn rebase_missing_upstream_fails_only_affected_repository_and_still_attempts_oth
 
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend", "tools"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     let tools = tmp.path().join("tools");
     setup_repo_with_initial_commit(&backend);
     setup_repo_with_initial_commit(&frontend);
     setup_repo_with_initial_commit(&tools);
+    create_rebasable_history(tmp.path(), "origin/main");
     create_rebasable_history(&backend, "origin/main");
     create_rebasable_history(&tools, "origin/main");
 
@@ -135,7 +142,7 @@ fn rebase_missing_upstream_fails_only_affected_repository_and_still_attempts_oth
 fn rebase_conflict_preserves_rebase_state_and_does_not_stop_clean_repositories()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
@@ -159,11 +166,12 @@ fn rebase_conflict_preserves_rebase_state_and_does_not_stop_clean_repositories()
 fn rebase_successes_are_not_rolled_back_after_another_repository_fails()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
     setup_repo_with_initial_commit(&frontend);
+    create_rebasable_history(tmp.path(), "origin/main");
     create_rebasable_history(&backend, "origin/main");
 
     git_vmr()
@@ -181,7 +189,7 @@ fn rebase_successes_are_not_rolled_back_after_another_repository_fails()
 fn rebase_reports_repository_suffixes_and_orders_failures_by_repository_name()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["alpha", "beta", "zeta"]);
     let alpha = tmp.path().join("alpha");
     let beta = tmp.path().join("beta");
     let zeta = tmp.path().join("zeta");
@@ -197,7 +205,7 @@ fn rebase_reports_repository_suffixes_and_orders_failures_by_repository_name()
         .failure()
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::starts_with(
-            "fatal: invalid upstream 'origin/main' (alpha, zeta)\n"
+            "fatal: invalid upstream 'origin/main' (., alpha, zeta)\n"
         ));
 
     assert!(head_contains(&beta, "origin/main"));
@@ -207,11 +215,12 @@ fn rebase_reports_repository_suffixes_and_orders_failures_by_repository_name()
 fn rebase_uses_nested_working_dir_and_global_c_option_for_discovery()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     setup_repo_with_initial_commit(&backend);
     setup_repo_with_initial_commit(&frontend);
+    create_rebasable_history(tmp.path(), "origin/main");
     create_rebasable_history(&backend, "origin/main");
 
     git_vmr()
@@ -236,4 +245,27 @@ fn rebase_uses_nested_working_dir_and_global_c_option_for_discovery()
         .stderr(predicate::str::is_empty());
     assert_ne!(head(&frontend), before);
     assert!(head_contains(&frontend, "origin/main"));
+}
+
+#[test]
+fn rebase_that_stops_without_a_manifest_says_how_to_abort()
+{
+    // Arrange: `bare` drops the manifest and conflicts elsewhere
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &[]);
+    git(tmp.path(), ["checkout", "--quiet", "-b", "bare"]);
+    git(tmp.path(), ["rm", "--quiet", ".gitvmr"]);
+    write_commit(tmp.path(), "conflict.txt", "bare\n", "bare");
+    git(tmp.path(), ["checkout", "--quiet", "master"]);
+    write_commit(tmp.path(), "conflict.txt", "master\n", "master");
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["rebase", "bare"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "hint: use 'git rebase --abort' in the root repo to go back"
+        ));
 }

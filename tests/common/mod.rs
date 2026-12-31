@@ -70,6 +70,9 @@ pub fn git_vmr() -> Command
         command.env_remove(var);
     }
     command.envs(NO_AUTO_MAINTENANCE);
+
+    // Fixtures clone from local paths, which git blocks in a manifest
+    command.env("GIT_ALLOW_PROTOCOL", "file");
     command
 }
 
@@ -121,15 +124,76 @@ pub fn git_output<const N: usize>(dir: &Path, args: [&str; N]) -> String
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-pub fn init_vmr(path: &Path)
+/// Makes `path` a VMR root: a root repo with one commit declaring `repos`
+/// (see [`declare`]). The child repos themselves are created separately,
+/// so a declared name without a matching [`init_repo`] is a child repo that
+/// is not cloned.
+pub fn init_vmr(path: &Path, repos: &[&str])
 {
-    fs::create_dir(path.join(".gitvmr")).expect("failed to create marker");
+    // Make a root repo
+    git(path, ["init", "--quiet", "--initial-branch=master"]);
+    configure_repo(path);
+
+    // Declare child repos and commit the declarations
+    declare(path, repos);
+    git(path, ["add", ".gitvmr", ".gitignore", ".ignore"]);
+    git(path, ["commit", "--quiet", "-m", "Declare child repos"]);
+}
+
+/// Rewrites the VMR root's manifest to declare exactly `repos` (name =
+/// path, with `file://` URLs) and its ignore files to match.
+pub fn declare(path: &Path, repos: &[&str])
+{
+    // Write manifest
+    let manifest = repos
+        .iter()
+        .map(|repo| {
+            let url = format!("file:///remotes/{repo}.git");
+            format!("[repo.\"{repo}\"]\npath = \"{repo}\"\nurl = \"{url}\"\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(path.join(".gitvmr"), manifest)
+        .expect("failed to write manifest");
+
+    // Write .gitignore
+    let gitignore =
+        repos.iter().map(|repo| format!("/{repo}/\n")).collect::<String>();
+    fs::write(path.join(".gitignore"), gitignore)
+        .expect("failed to write .gitignore");
+
+    // Write .ignore
+    let ignore =
+        repos.iter().map(|repo| format!("!/{repo}/\n")).collect::<String>();
+    fs::write(path.join(".ignore"), ignore).expect("failed to write .ignore");
+}
+
+/// How the CLI shows the directory it was run from: the process working dir,
+/// which resolves symlinks such as macOS's `/var` on Unix.
+#[cfg(unix)]
+pub fn shown_dir(path: &Path) -> PathBuf
+{
+    path.canonicalize().expect("failed to canonicalize path")
+}
+
+/// How the CLI shows the directory it was run from: GetCurrentDirectory
+/// preserves the spelling passed to `current_dir`.
+#[cfg(windows)]
+pub fn shown_dir(path: &Path) -> PathBuf
+{
+    path.to_path_buf()
 }
 
 pub fn init_repo(path: &Path)
 {
     fs::create_dir(path).expect("failed to create repo dir");
     git(path, ["init", "--initial-branch=master"]);
+    configure_repo(path);
+}
+
+/// Gives a repo the fixture identity and line-ending settings.
+fn configure_repo(path: &Path)
+{
     git(path, ["config", "core.autocrlf", "false"]);
     git(path, ["config", "user.email", "test@example.com"]);
     git(path, ["config", "user.name", "Test User"]);
@@ -148,9 +212,7 @@ pub fn clone_repo(source: &Path, destination: &Path)
             .and_then(|name| name.to_str())
             .expect("destination name should be UTF-8")
     ]);
-    git(destination, ["config", "core.autocrlf", "false"]);
-    git(destination, ["config", "user.email", "test@example.com"]);
-    git(destination, ["config", "user.name", "Test User"]);
+    configure_repo(destination);
 }
 
 pub fn write_commit(path: &Path, file: &str, content: &str, message: &str)
@@ -170,7 +232,7 @@ pub fn commit_file(path: &Path, file: &str)
 }
 
 /// A materialized VMR fixture: a tempdir holding a `vmr` subdirectory with
-/// the `.gitvmr` marker and one committed child repo per requested name.
+/// a root repo declaring one committed child repo per requested name.
 ///
 /// Owning the [`TempDir`] keeps the fixture alive for the test's duration;
 /// the VMR sits in a subdirectory so worktree roots can materialize as
@@ -188,7 +250,7 @@ impl TestVmr
         let tmp = tempfile::tempdir().expect("failed to create temp dir");
         let vmr = tmp.path().join("vmr");
         fs::create_dir(&vmr).expect("failed to create vmr dir");
-        init_vmr(&vmr);
+        init_vmr(&vmr, repos);
 
         for repo in repos
         {

@@ -45,7 +45,7 @@ fn mv_requires_at_least_source_and_destination_operands_and_rejects_options()
 fn mv_moves_tracked_file_and_directory_within_one_repo()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend"]);
     let backend = tmp.path().join("backend");
     init_repo(&backend);
     commit_file(&backend, "src/old.rs");
@@ -83,7 +83,7 @@ fn mv_moves_tracked_file_and_directory_within_one_repo()
 fn mv_moves_tracked_file_and_directory_between_repos()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     init_repo(&backend);
@@ -133,7 +133,7 @@ fn mv_moves_tracked_file_and_directory_between_repos()
 fn mv_uses_child_working_dir_and_working_dir_argument()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     init_repo(&backend);
@@ -170,7 +170,7 @@ fn mv_uses_child_working_dir_and_working_dir_argument()
 fn mv_supports_destination_directory_semantics()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     init_repo(&backend);
@@ -199,7 +199,7 @@ fn mv_supports_destination_directory_semantics()
 fn mv_moves_multiple_files_within_one_repo()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend"]);
     let backend = tmp.path().join("backend");
     init_repo(&backend);
     commit_file(&backend, "src/a.rs");
@@ -233,7 +233,7 @@ fn mv_moves_multiple_files_within_one_repo()
 fn mv_moves_multiple_files_from_one_repo_into_another_repo_root()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     init_repo(&backend);
@@ -276,7 +276,7 @@ fn mv_moves_multiple_files_from_one_repo_into_another_repo_root()
 fn mv_moves_multiple_files_from_multiple_repos_into_one_directory()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend", "tools"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     let tools = tmp.path().join("tools");
@@ -309,7 +309,7 @@ fn mv_moves_multiple_files_from_multiple_repos_into_one_directory()
 fn mv_multi_source_uses_child_working_dir_and_working_dir_argument()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend", "tools"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     let tools = tmp.path().join("tools");
@@ -357,10 +357,10 @@ fn mv_multi_source_uses_child_working_dir_and_working_dir_argument()
 fn mv_rejects_invalid_ownership_before_moving()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
-    fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
-    fs::write(tmp.path().join("README.md"), "vmr\n")
-        .expect("failed to write root file");
+    init_vmr(tmp.path(), &["backend"]);
+    init_repo(&tmp.path().join("scratch"));
+    fs::create_dir(tmp.path().join("vendor")).expect("failed to create dir");
+    init_repo(&tmp.path().join("vendor/lib"));
     let backend = tmp.path().join("backend");
     init_repo(&backend);
     commit_file(&backend, "src/main.rs");
@@ -368,9 +368,8 @@ fn mv_rejects_invalid_ownership_before_moving()
     for (source, destination, message) in [
         ("../outside.txt", "backend/outside.txt", "outside virtual monorepo"),
         ("backend/src/main.rs", "../outside.txt", "outside virtual monorepo"),
-        ("backend/src/main.rs", ".gitvmr/main.rs", "metadata"),
-        ("backend/src/main.rs", "docs/main.rs", "child Git repository"),
-        ("backend/src/main.rs", "README.md", "child Git repository"),
+        ("backend/src/main.rs", "scratch/main.rs", "'scratch' is not declared"),
+        ("backend/src/main.rs", "vendor/lib/main.rs", "nested Git repository"),
         (".", "backend/all", "VMR root aggregate")
     ]
     {
@@ -390,7 +389,7 @@ fn mv_rejects_invalid_ownership_before_moving()
 fn mv_rejects_cross_repo_untracked_source_before_moving()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     init_repo(&backend);
@@ -422,7 +421,7 @@ fn mv_rejects_cross_repo_destination_conflicts_and_missing_parents_before_moving
 
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend", "frontend"]);
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     init_repo(&backend);
@@ -464,8 +463,8 @@ fn mv_rejects_cross_repo_destination_conflicts_and_missing_parents_before_moving
 fn mv_rejects_multi_source_preflight_failures_before_moving()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
-    fs::create_dir(tmp.path().join("docs")).expect("failed to create docs dir");
+    init_vmr(tmp.path(), &["backend", "frontend", "tools"]);
+    init_repo(&tmp.path().join("scratch"));
     let backend = tmp.path().join("backend");
     let frontend = tmp.path().join("frontend");
     let tools = tmp.path().join("tools");
@@ -515,8 +514,8 @@ fn mv_rejects_multi_source_preflight_failures_before_moving()
             "already exists"
         ),
         (
-            vec!["mv", "backend/src/a.rs", "docs/b.rs", "tools/archive"],
-            "child Git repository"
+            vec!["mv", "backend/src/a.rs", "scratch/b.rs", "tools/archive"],
+            "'scratch' is not declared"
         ),
         (
             vec![
@@ -552,7 +551,7 @@ fn mv_rejects_multi_source_preflight_failures_before_moving()
 fn mv_same_repo_git_failure_reports_repo_context()
 {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
-    init_vmr(tmp.path());
+    init_vmr(tmp.path(), &["backend"]);
     let backend = tmp.path().join("backend");
     init_repo(&backend);
     commit_file(&backend, "tracked.rs");
@@ -572,4 +571,36 @@ fn mv_same_repo_git_failure_reports_repo_context()
 
     assert!(backend.join("untracked.rs").exists());
     assert_eq!(staged_status(&backend), "");
+}
+
+#[test]
+fn mv_refuses_a_child_root_as_source()
+{
+    for destination in ["services", "frontend"]
+    {
+        // Arrange
+        let tmp = tempfile::tempdir().expect("failed to create temp dir");
+        init_vmr(tmp.path(), &["backend", "frontend"]);
+        for name in ["backend", "frontend"]
+        {
+            init_repo(&tmp.path().join(name));
+            commit_file(&tmp.path().join(name), "README.md");
+        }
+
+        // Act
+        git_vmr()
+            .current_dir(tmp.path())
+            .args(["mv", "backend", destination])
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(
+                "error: moving child repo 'backend' is not supported yet\n\
+                 hint: edit its path in .gitvmr, .gitignore and .ignore, then move the \
+                 directory\n"
+            );
+
+        // Assert
+        assert!(tmp.path().join("backend/README.md").exists());
+    }
 }

@@ -1,9 +1,15 @@
 use crate::cli::CliContext;
+use crate::git::{Git, stderr};
 use crate::render::Rendered;
-use crate::vmr::{InitOutcome, Vmr};
+use crate::vmr::{
+    self, Candidate, Declarable, IgnoreFiles, Layout, MANIFEST, Manifest,
+    ManifestEditor, Membership, RepoPath, skipped
+};
 use anyhow::{Context, Result, bail};
+use path_clean::PathClean;
+use std::fmt::Write;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Create an empty virtual monorepo or reinitialize an existing one
 #[derive(clap::Args)]
@@ -23,7 +29,7 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
     let target_dir = match args.directory.as_deref()
     {
         // Resolve provided directory against the effective working directory
-        Some(directory) => working_dir.join(directory),
+        Some(directory) => working_dir.join(directory).clean(),
 
         // If none provided, use the effective working directory
         None => working_dir.to_path_buf()
@@ -46,164 +52,138 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
         )
     })?;
 
-    let message = match Vmr::init(&target_dir)?
-    {
-        InitOutcome::Created =>
-            format!("Created .gitvmr in {}\n", target_dir.display()),
-        InitOutcome::Reinitialized => format!(
-            "Reinitialized existing virtual monorepo in {}/\n",
-            target_dir.join(".gitvmr").display()
-        )
-    };
+    let git = &context.git;
+    let manifest_path = target_dir.join(MANIFEST);
+    let mut rendered = Rendered::default();
 
-    Ok(message.into())
+    // Reinitialize, refuse or convert by what the target already holds
+    match Layout::of(&target_dir)
+    {
+        // An existing manifest is left alone: declaring later is `add`'s job
+        Layout::Root | Layout::ManifestWithoutGit =>
+        {
+            git.init_root(&target_dir)?;
+            rendered.stdout = format!(
+                "Reinitialized existing virtual monorepo in {}\n",
+                target_dir.display()
+            );
+            return Ok(rendered);
+        }
+
+        Layout::LegacyWorktreeRoot =>
+            return Err(vmr::legacy_worktree_root_error(&target_dir)),
+
+        // Convert a legacy VMR, whose marker directory held only config
+        Layout::LegacyVmr =>
+        {
+            fs::remove_dir_all(&manifest_path).with_context(|| {
+                format!("fatal: failed to remove '{}'", manifest_path.display())
+            })?;
+            rendered.stdout.push_str("Removed legacy .gitvmr directory\n");
+        }
+
+        Layout::NoManifest =>
+        {}
+    }
+
+    // Make the target a root repo
+    git.init_root(&target_dir)?;
+    let _ = writeln!(
+        rendered.stdout,
+        "Initialized virtual monorepo in {}",
+        target_dir.display()
+    );
+
+    // Backfill the manifest from the Git repositories already present, all
+    // of them undeclared against an empty manifest
+    let membership = Membership::read(&target_dir, &Manifest::default())?;
+    let mut editor = ManifestEditor::new();
+    let mut declared = Vec::new();
+    let mut ignored = Vec::new();
+    let unignored = IgnoreFiles::read(&target_dir)?
+        .unignored(git, membership.undeclared().iter().map(String::as_str))?;
+    for name in membership.undeclared()
+    {
+        let candidate = Candidate::assess(git, &membership, name)?;
+        let reason = match candidate.declarable()
+        {
+            Ok(Declarable { declaration, warning }) =>
+            {
+                editor.declare(&declaration);
+                let _ =
+                    writeln!(rendered.stdout, "{}", declaration.announcement());
+                rendered.stderr.extend(warning);
+                declared.push(declaration.path);
+                if !unignored.contains(&name.as_str())
+                {
+                    ignored.push(name.as_str());
+                }
+                continue;
+            }
+            Err(reason) => reason
+        };
+        rendered.stderr.push_str(&skipped(name, &reason));
+    }
+
+    // Mention the declared repos that were ignored: without a manifest, that
+    // can mean a repo of its own as well as one that should stay local
+    if !ignored.is_empty()
+    {
+        let _ = writeln!(
+            rendered.stderr,
+            "hint: '{}' were already ignored; to keep one out of the VMR, use \
+             'git vmr rm --cached <path>'",
+            ignored.join("', '")
+        );
+    }
+
+    // Write manifest
+    fs::write(&manifest_path, editor.to_string()).with_context(|| {
+        format!("fatal: failed to write '{}'", manifest_path.display())
+    })?;
+
+    // Ignore the declared child repos in the root repo
+    let mut files = MANIFEST.to_owned();
+    if !declared.is_empty()
+    {
+        let paths = declared.iter().map(RepoPath::as_str).collect::<Vec<_>>();
+        IgnoreFiles::read(&target_dir)?.ignore(&paths)?;
+        for name in IgnoreFiles::NAMES
+        {
+            let _ = write!(files, " {name}");
+        }
+    }
+
+    // Suggest next steps: until its first commit the root repo is unborn
+    let _ = write!(
+        rendered.stdout,
+        "\nNext, commit the manifest and add a remote:\n  \
+         git add {files}\n  \
+         git commit -m \"Create virtual monorepo\"\n  \
+         git remote add origin <url>\n"
+    );
+
+    Ok(rendered)
 }
 
-#[cfg(test)]
-mod tests
+impl Git
 {
-    use super::*;
-    use crate::config::Config;
-    use crate::test_support::cli_context;
-    use std::fs;
-    use std::path::Path;
-
-    #[test]
-    fn creates_config_directory_and_file()
+    /// Makes `dir` a Git repository unless it already is one.
+    fn init_root(&self, dir: &Path) -> Result<()>
     {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
+        // Keep an existing Git repository
+        if dir.join(".git").exists()
+        {
+            return Ok(());
+        }
 
-        // Act
-        run(&cli_context(tmp.path()), &InitArgs { directory: None }).unwrap();
+        // Run git init
+        let output = self.output(dir, ["init", "--quiet"])?;
+        if !output.status.success()
+        {
+            bail!("fatal: git init failed: {}", stderr(&output));
+        }
 
-        // Assert
-        assert!(tmp.path().join(".gitvmr").exists());
-        assert!(tmp.path().join(".gitvmr/config").exists());
-    }
-
-    #[test]
-    fn creates_config_in_absolute_target_directory()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("project");
-
-        // Act
-        run(&cli_context(Path::new("/ignored")), &InitArgs {
-            directory: Some(target.clone())
-        })
-        .unwrap();
-
-        // Assert
-        assert!(target.join(".gitvmr/config").is_file());
-    }
-
-    #[test]
-    fn writes_default_config()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-
-        // Act
-        run(&cli_context(tmp.path()), &InitArgs { directory: None }).unwrap();
-
-        // Assert
-        let contents =
-            fs::read_to_string(tmp.path().join(".gitvmr/config")).unwrap();
-        let expected = toml::to_string(&Config::default()).unwrap();
-        assert_eq!(contents, expected);
-    }
-
-    #[test]
-    fn is_idempotent()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        run(&cli_context(tmp.path()), &InitArgs { directory: None }).unwrap();
-        let first =
-            fs::read_to_string(tmp.path().join(".gitvmr/config")).unwrap();
-
-        // Act
-        run(&cli_context(tmp.path()), &InitArgs { directory: None }).unwrap();
-
-        // Assert
-        let second =
-            fs::read_to_string(tmp.path().join(".gitvmr/config")).unwrap();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn does_not_overwrite_existing_config()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let config_dir = tmp.path().join(".gitvmr");
-        fs::create_dir_all(&config_dir).unwrap();
-        fs::write(config_dir.join("config"), "custom content").unwrap();
-
-        // Act
-        run(&cli_context(tmp.path()), &InitArgs { directory: None }).unwrap();
-
-        // Assert
-        let contents = fs::read_to_string(config_dir.join("config")).unwrap();
-        assert_eq!(contents, "custom content");
-    }
-
-    #[test]
-    fn errors_when_target_exists_as_file()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("file");
-        fs::write(&file, "").unwrap();
-
-        // Act
-        let err = run(&cli_context(tmp.path()), &InitArgs {
-            directory: Some(PathBuf::from("file"))
-        })
-        .unwrap_err();
-
-        // Assert
-        let msg = format!("{err:#}");
-        assert!(msg.contains("Not a directory"), "unexpected error: {msg}");
-        assert!(!file.join(".gitvmr/config").exists());
-    }
-
-    #[test]
-    fn creates_missing_target_directory()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("project");
-
-        // Act
-        run(&cli_context(tmp.path()), &InitArgs {
-            directory: Some(PathBuf::from("project"))
-        })
-        .unwrap();
-
-        // Assert
-        assert!(target.is_dir());
-        assert!(target.join(".gitvmr/config").is_file());
-    }
-
-    #[test]
-    fn creates_config_in_existing_target_directory()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("project");
-        fs::create_dir(&target).unwrap();
-
-        // Act
-        run(&cli_context(tmp.path()), &InitArgs {
-            directory: Some(PathBuf::from("project"))
-        })
-        .unwrap();
-
-        // Assert
-        assert!(target.join(".gitvmr/config").is_file());
-        assert!(!tmp.path().join(".gitvmr").exists());
+        Ok(())
     }
 }

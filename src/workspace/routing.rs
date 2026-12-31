@@ -1,12 +1,13 @@
-use crate::vmr::Repo;
+use crate::vmr::{Classification, Membership, Repo};
 use anyhow::{Context, Result, bail};
 use path_clean::PathClean;
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// The declared per-command rule for what happens when a user-supplied
 /// path resolves to the aggregate path: allowed to expand across the
 /// workspace, or denied with a command-supplied message.
+#[derive(Clone)]
 pub enum AggregatePolicy
 {
     Allow,
@@ -16,6 +17,7 @@ pub enum AggregatePolicy
 /// What a path-taking command operates over: explicit paths with a
 /// declared aggregate policy, or the entire VMR chosen deliberately via
 /// the aggregate path.
+#[derive(Clone)]
 pub enum Scope
 {
     Paths
@@ -26,27 +28,28 @@ pub enum Scope
     EntireVmr
 }
 
-/// The router: a borrowed view over a workspace's fixed snapshot — the
-/// VMR root, the child repos, and the working dir the workspace was
-/// opened from — turning a scope into owning child repos with
-/// repo-relative paths. Private to the workspace core; slices reach
-/// routing only through the workspace.
+/// The router: a borrowed view over a workspace's fixed snapshot — its
+/// membership and the working dir the workspace was opened from — turning a
+/// scope into owning member repos with repo-relative paths. Private to the
+/// workspace core; slices reach routing only through the workspace.
 pub struct Router<'a>
 {
-    root: &'a Path,
-    repos: &'a [Repo],
+    membership: &'a Membership,
     working_dir: &'a Path
 }
 
 impl<'a> Router<'a>
 {
-    pub fn new(
-        root: &'a Path,
-        repos: &'a [Repo],
-        working_dir: &'a Path
-    ) -> Router<'a>
+    pub fn new(membership: &'a Membership, working_dir: &'a Path)
+    -> Router<'a>
     {
-        Router { root, repos, working_dir }
+        Router { membership, working_dir }
+    }
+
+    /// The VMR root directory.
+    fn root(&self) -> &'a Path
+    {
+        &self.membership.root().absolute_path
     }
 
     /// Resolves a user-supplied path against the working dir and
@@ -65,7 +68,7 @@ impl<'a> Router<'a>
         resolved.clean()
     }
 
-    /// Routes the scope to its owning child repos, grouping repo-relative
+    /// Routes the scope to its owning member repos, grouping repo-relative
     /// paths per repo. Paths route one by one so the first problem in
     /// path order wins, enforcing the aggregate policy as each path is
     /// reached.
@@ -74,13 +77,12 @@ impl<'a> Router<'a>
         let (paths, aggregate) = match scope
         {
             Scope::Paths { paths, aggregate } => (paths, aggregate),
-            // The aggregate path expands to every snapshotted child repo
+            // The aggregate path expands to every member repo
             Scope::EntireVmr =>
             {
                 return Ok(self
-                    .repos
-                    .iter()
-                    .map(|repo| (repo.clone(), vec![PathBuf::from(".")]))
+                    .aggregate()
+                    .map(|(repo, path)| (repo, vec![path]))
                     .collect());
             }
         };
@@ -110,9 +112,9 @@ impl<'a> Router<'a>
         Ok(grouped)
     }
 
-    /// Routes a single operand to its owning child repo. Single-operand
+    /// Routes a single operand to its owning member repo. Single-operand
     /// routing always denies the aggregate path: one operand cannot
-    /// expand to many child repos.
+    /// expand to many member repos.
     pub fn route_single(&self, path: &Path) -> Result<(Repo, PathBuf)>
     {
         let target = self.target(path);
@@ -125,88 +127,88 @@ impl<'a> Router<'a>
             );
         }
 
-        // Reuse normal child repository ownership checks
+        // Reuse normal member repo ownership checks
         self.route_target(&target)
             .with_context(|| {
                 format!("error: failed to route '{}'", path.display())
             })?
             .into_iter()
             .next()
-            .context("error: path did not route to a child repository")
+            .context("error: path did not route to a member repo")
     }
 
     /// Whether a target is the aggregate path: the VMR root itself.
     fn is_aggregate(&self, target: &Path) -> bool
     {
-        target == self.root
+        target == self.root()
+    }
+
+    /// What the aggregate path expands to: every member repo, whole.
+    fn aggregate(&self) -> impl Iterator<Item = (Repo, PathBuf)> + 'a
+    {
+        self.membership
+            .members()
+            .iter()
+            .map(|repo| (repo.clone(), PathBuf::from(".")))
     }
 
     fn route_target(&self, target: &Path) -> Result<Vec<(Repo, PathBuf)>>
     {
-        // Expand the aggregate VMR root view across child repositories
+        // Expand the aggregate path across every member repo
         if self.is_aggregate(target)
         {
-            return Ok(self
-                .repos
-                .iter()
-                .map(|repo| (repo.clone(), PathBuf::from(".")))
-                .collect());
+            return Ok(self.aggregate().collect());
         }
 
+        // Route into member repos; a child root is that child, whole
+        match self.classify(target)?
+        {
+            Classification::Member(repo, path) =>
+                Ok(vec![(repo.clone(), path)]),
+            Classification::ChildRoot(repo) =>
+                Ok(vec![(repo.clone(), PathBuf::from("."))]),
+            Classification::Undeclared(name) => bail!(
+                "error: '{name}' is not declared; use 'git vmr add' to declare \
+                 it"
+            )
+        }
+    }
+
+    /// The path of the child repo, cloned or not, whose root directory a
+    /// user-supplied path names.
+    pub fn child_root(&self, path: &Path) -> Option<&'a str>
+    {
+        let target = self.target(path);
+        let relative = target.strip_prefix(self.root()).ok()?;
+        self.membership.child_root(relative)
+    }
+
+    /// Classifies a user-supplied path by what owns it, without routing it
+    /// into a member repo.
+    pub fn classify_path(&self, path: &Path) -> Result<Classification<'a>>
+    {
+        self.classify(&self.target(path)).with_context(|| {
+            format!("error: failed to route '{}'", path.display())
+        })
+    }
+
+    /// Classifies a target by what owns it: a member repo, or an undeclared
+    /// repo, with the path relative to it, or a child root itself. Fails
+    /// for a target outside the VMR, inside a missing child repo, or inside
+    /// a Git repository nested below the first level.
+    fn classify(&self, target: &Path) -> Result<Classification<'a>>
+    {
         // Ensure path stays inside the VMR root
-        let relative = target.strip_prefix(self.root).with_context(|| {
+        let relative = target.strip_prefix(self.root()).with_context(|| {
             format!(
                 "error: '{}' is outside virtual monorepo '{}'",
                 target.display(),
-                self.root.display()
+                self.root().display()
             )
         })?;
 
-        // Use first path component as owning child repository
-        let mut components = relative.components();
-        let repo_name = match components.next()
-        {
-            Some(Component::Normal(name)) => name,
-            _ =>
-            {
-                bail!(
-                    "error: '{}' is not owned by a child repository",
-                    target.display()
-                );
-            }
-        };
-
-        // Reject VMR metadata paths
-        if repo_name == ".gitvmr"
-        {
-            bail!(
-                "error: cannot route virtual monorepo metadata path '{}'",
-                target.display()
-            );
-        }
-
-        // Require explicit paths to be owned by snapshotted child repositories
-        let repo_path = self.root.join(repo_name);
-        let repo = self
-            .repos
-            .iter()
-            .find(|repo| repo.path == repo_path)
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "error: '{}' is not owned by a child Git repository",
-                    target.display()
-                )
-            })?;
-
-        // Build path relative to owning repository
-        let mut repo_relative_path = components.as_path().to_path_buf();
-        if repo_relative_path.as_os_str().is_empty()
-        {
-            repo_relative_path.push(".");
-        }
-
-        Ok(vec![(repo, repo_relative_path)])
+        // Classify by what owns the path within the VMR
+        self.membership.classify(relative)
     }
 }
 
@@ -214,17 +216,41 @@ impl<'a> Router<'a>
 mod tests
 {
     use super::*;
+    use crate::test_support::manifest;
 
     // Routing is pure path math: fixtures are literal paths, no
     // filesystem or git involved.
     fn repo(root: &Path, name: &str) -> Repo
     {
-        Repo { name: name.to_owned(), path: root.join(name) }
+        crate::test_support::repo(name, root.join(name))
     }
 
-    fn repos(root: &Path) -> Vec<Repo>
+    fn membership(root: &Path) -> Membership
     {
-        vec![repo(root, "backend"), repo(root, "frontend")]
+        Membership::new(
+            root,
+            &manifest(&["api", "backend", "frontend"]),
+            ["backend", "frontend", "scratch"].map(str::to_owned),
+            |_| false
+        )
+    }
+
+    #[test]
+    fn classifying_a_path_outside_the_vmr_fails()
+    {
+        // Arrange
+        let root = Path::new("/vmr");
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
+
+        // Act
+        let err = router.classify(Path::new("/elsewhere/a.rs")).unwrap_err();
+
+        // Assert
+        assert_eq!(
+            err.to_string(),
+            "error: '/elsewhere/a.rs' is outside virtual monorepo '/vmr'"
+        );
     }
 
     #[test]
@@ -232,8 +258,8 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let routed = router.route_single(Path::new("backend")).unwrap();
@@ -247,8 +273,8 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let routed =
@@ -266,8 +292,8 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let routed = router
@@ -292,30 +318,31 @@ mod tests
     }
 
     #[test]
-    fn entire_vmr_scope_expands_to_every_child_repo()
+    fn entire_vmr_scope_expands_to_every_member_repo()
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let routed = router.route(Scope::EntireVmr).unwrap();
 
         // Assert
         assert_eq!(routed.into_iter().collect::<Vec<_>>(), vec![
+            (Repo::root(root), vec![PathBuf::from(".")]),
             (repo(root, "backend"), vec![PathBuf::from(".")]),
             (repo(root, "frontend"), vec![PathBuf::from(".")])
         ]);
     }
 
     #[test]
-    fn allow_policy_expands_the_aggregate_path_to_every_child_repo()
+    fn allow_policy_expands_the_aggregate_path_to_every_member_repo()
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let routed = router
@@ -326,7 +353,7 @@ mod tests
             .unwrap();
 
         // Assert
-        assert_eq!(routed.len(), 2);
+        assert_eq!(routed.len(), 3);
     }
 
     #[test]
@@ -334,14 +361,14 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
+        let membership = membership(root);
         let backend = root.join("backend");
 
         // The aggregate path is denied however the user spells it
         for (working_dir, path) in [(root, "."), (backend.as_path(), "..")]
         {
             // Arrange
-            let router = Router::new(root, &repos, working_dir);
+            let router = Router::new(&membership, working_dir);
 
             // Act
             let err = router
@@ -361,8 +388,8 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let routed = router
@@ -382,19 +409,19 @@ mod tests
     {
         // Arrange: the unroutable path precedes the denied aggregate path
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let err = router
             .route(Scope::Paths {
-                paths: vec![PathBuf::from("nonexistent"), PathBuf::from(".")],
+                paths: vec![PathBuf::from("scratch/a"), PathBuf::from(".")],
                 aggregate: AggregatePolicy::Deny("denied".to_owned())
             })
             .unwrap_err();
 
         // Assert
-        assert!(format!("{err:#}").contains("failed to route 'nonexistent'"));
+        assert!(format!("{err:#}").contains("failed to route 'scratch/a'"));
     }
 
     #[test]
@@ -402,8 +429,8 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let err = router
@@ -415,32 +442,32 @@ mod tests
     }
 
     #[test]
-    fn rejects_vmr_metadata_paths()
+    fn routes_paths_outside_every_child_repo_to_the_root_repo()
     {
-        // Arrange
+        // Arrange: docs is not a repo, README.md and .gitvmr are root files
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
-        // Act
-        let err = router
-            .route_single(Path::new(".gitvmr/config"))
-            .expect_err("path should fail");
+        for path in ["README.md", "docs/guide.md", ".gitvmr"]
+        {
+            // Act
+            let routed = router.route_single(Path::new(path)).unwrap();
 
-        // Assert
-        assert!(format!("{err:#}").contains("metadata"));
+            // Assert
+            assert_eq!(routed, (Repo::root(root), PathBuf::from(path)));
+        }
     }
 
     #[test]
-    fn rejects_paths_not_owned_by_a_child_repo()
+    fn rejects_paths_inside_an_undeclared_repo()
     {
-        // Arrange: docs is not a snapshotted child repo, README.md is a
-        // root file
+        // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
-        for path in ["docs/readme.md", "README.md"]
+        for path in ["scratch/notes.md", "scratch"]
         {
             // Act
             let err = router
@@ -448,7 +475,7 @@ mod tests
                 .expect_err("path should fail");
 
             // Assert
-            assert!(format!("{err:#}").contains("child Git repository"));
+            assert!(format!("{err:#}").contains("'scratch' is not declared"));
         }
     }
 
@@ -457,8 +484,8 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
-        let router = Router::new(root, &repos, root);
+        let membership = membership(root);
+        let router = Router::new(&membership, root);
 
         // Act
         let err = router.route_single(Path::new(".")).unwrap_err();
@@ -472,9 +499,9 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
+        let membership = membership(root);
         let working_dir = root.join("frontend");
-        let router = Router::new(root, &repos, &working_dir);
+        let router = Router::new(&membership, &working_dir);
 
         // Act
         let target = router.target(Path::new("../backend/a.rs"));
@@ -488,9 +515,9 @@ mod tests
     {
         // Arrange
         let root = Path::new("/vmr");
-        let repos = repos(root);
+        let membership = membership(root);
         let working_dir = root.join("frontend");
-        let router = Router::new(root, &repos, &working_dir);
+        let router = Router::new(&membership, &working_dir);
 
         // Act
         let target = router.target(Path::new("/vmr/backend/../backend/a.rs"));

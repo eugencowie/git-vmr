@@ -9,13 +9,13 @@ pub fn run(
     args: &RestoreArgs
 ) -> Result<Rendered>
 {
-    // The aggregate path restores every child repo, matching `git restore`
+    // The aggregate path restores every member repo, as `git restore .` would
     let scope = Scope::Paths {
         paths: args.paths.to_vec(),
         aggregate: AggregatePolicy::Allow
     };
 
-    // Restore routed paths in each owning child repository
+    // Restore routed paths in each owning member repo
     workspace.run_routed(scope, |git, repo, repo_paths| {
         git.restore(repo, repo_paths, &args.options)
     })
@@ -73,7 +73,7 @@ impl Git
         }
 
         args.push(OsString::from("--"));
-        let output = self.path_output(&repo.path, args, paths)?;
+        let output = self.path_output(&repo.absolute_path, args, paths)?;
 
         command_result(
             repo,
