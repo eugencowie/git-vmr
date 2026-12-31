@@ -10,6 +10,9 @@ concurrency:
 
 env:
   MISE_TASK_RUN_AUTO_INSTALL: false
+  # release-plz runs cargo (a mise wrapper) at older commits. Without this, mise
+  # rewrites their mise.lock and release-plz's next checkout fails.
+  MISE_LOCKED: 1
 
 jobs:
   prepare-release:
@@ -22,19 +25,19 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: true
           token: ${{ secrets.RELEASE_PLZ_TOKEN }}
 
       - name: Install tools
-        uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+        uses: jdx/mise-action@v5.2.9
         with:
           install_args: rust mr-boxington release-plz git-cliff gh
 
       - name: Configure git
-        uses: release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4 # v0.1.2
+        uses: release-plz/git-config@v0.1.2
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
 
@@ -68,14 +71,14 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: true
           token: ${{ secrets.RELEASE_PLZ_TOKEN }}
 
       - name: Install tools
-        uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+        uses: jdx/mise-action@v5.2.9
         with:
           install_args: rust mr-boxington release-plz
 

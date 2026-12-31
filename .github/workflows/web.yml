@@ -45,7 +45,7 @@ on:
   #
   # This reads nothing from the triggering run: it checks out main and rebuilds
   # from there.
-  # jactionlint ignore=dangerous-triggers
+  # arbitre ignore=dangerous-triggers
   workflow_run:
     workflows: ["Release assets"]
     types:
@@ -70,13 +70,13 @@ jobs:
     timeout-minutes: 15
     steps:
       # Setup
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+      - uses: jdx/mise-action@v5.2.9
         with:
-          install_args: rust mr-boxington github:axodotdev/oranda node
+          install_args: rust mr-boxington github:eugencowie/oranda node
 
       # If you use any mdbook plugins, here's the place to install them!
 
@@ -84,10 +84,13 @@ jobs:
       #
       # This will write all output to ./target/public/ (including copying mdbook's output to there).
       - name: Run oranda
+        env:
+          # Lets oranda fetch releases directly from GitHub instead of through axo's proxy
+          GITHUB_TOKEN: ${{ github.token }}
         run: mise run site
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@v5.0.1
         with:
           path: target/public
 
@@ -114,4 +117,4 @@ jobs:
       # The other defaults work fine.
       - name: Deploy to Github Pages
         id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        uses: actions/deploy-pages@v5.0.1
