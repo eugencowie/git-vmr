@@ -17,7 +17,7 @@ We revisited submodules once clone was built, hoping to replace our own code wit
 
 We rejected the second variant after prototyping it, because git then treats child repos as its own:
 
-- **Ordinary git commands in the root repo can move or delete child repos.** `git rm -r .` deletes their directories, untracked files included, and `git reset --hard` with `submodule.recurse` set checks out the stale pin. git-vmr can guard its own commands, but not what IDEs, scripts, and coding agents run. Ignored directories are left alone by all of these.
+- **Ordinary git commands in the root repo can move or delete child repos.** `git rm -r .` deletes their directories, ignored files such as `.env` included, and with `-f` untracked and changed files too, and `git reset --hard` with `submodule.recurse` set checks out the stale pin. git-vmr can guard its own commands, but not what IDEs, scripts, and coding agents run. Ignored directories are left alone by all of these.
 - **It conflicts more.** Two branches that add the same repo at different commits conflict on the pin, and git appends to `.gitmodules`, so branches that add different repos conflict too. Avoiding both takes a dummy pin, which breaks the links hosting sites show, and our own `.gitmodules` editor.
 - **It saves little.** The prototype had about 670 fewer lines of production code out of 10,000, before fixing these problems. Routing, membership, cloning, and worktrees stay, and moving and removing worktrees needs our own safety checks.
 
