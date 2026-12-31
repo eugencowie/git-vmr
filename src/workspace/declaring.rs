@@ -46,7 +46,7 @@ impl<'a> Workspace<'a>
             .iter()
             .map(|declaration| declaration.path.as_str())
             .collect::<Vec<_>>();
-        IgnoreFiles::read(self.root()).ignore(&paths)?;
+        IgnoreFiles::read(self.root())?.ignore(&paths)?;
         self.git.stage_membership(self.root(), &IgnoreFiles::NAMES)?;
 
         // Move to the resulting membership
@@ -77,7 +77,7 @@ impl<'a> Workspace<'a>
             }
         })?;
         let ignored = paths.iter().map(String::as_str).collect::<Vec<_>>();
-        let changed = IgnoreFiles::read(self.root()).unignore(&ignored)?;
+        let changed = IgnoreFiles::read(self.root())?.unignore(&ignored)?;
         self.git.stage_membership(self.root(), &changed)?;
 
         // Move to the resulting membership

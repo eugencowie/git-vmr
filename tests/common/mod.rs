@@ -70,6 +70,9 @@ pub fn git_vmr() -> Command
         command.env_remove(var);
     }
     command.envs(NO_AUTO_MAINTENANCE);
+
+    // Fixtures clone from local paths, which git blocks in a manifest
+    command.env("GIT_ALLOW_PROTOCOL", "file");
     command
 }
 

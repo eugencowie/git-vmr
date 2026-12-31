@@ -54,7 +54,7 @@ impl Repo
 }
 
 /// The root repo first, then child repos by path. Sorting by path alone
-/// would not do: `.` does not reliably sort first, as `-` and `!` precede
+/// would not do: `.` does not reliably sort first, as `!` and `+` precede
 /// it.
 impl Ord for Repo
 {
@@ -89,9 +89,9 @@ mod tests
     #[test]
     fn sorts_the_root_repo_first_then_children_by_path()
     {
-        // Arrange: `-` and `!` sort before `.`
+        // Arrange: `!` and `+` sort before `.`
         let root = Path::new("/vmr");
-        let manifest = manifest(&["frontend", "-dash", "backend", "!bang"]);
+        let manifest = manifest(&["frontend", "+plus", "backend", "!bang"]);
         let mut repos = manifest
             .declarations()
             .iter()
@@ -106,7 +106,7 @@ mod tests
         // Assert
         assert_eq!(
             repos.iter().map(|repo| repo.path.as_str()).collect::<Vec<_>>(),
-            [".", "!bang", "-dash", "backend", "frontend"]
+            [".", "!bang", "+plus", "backend", "frontend"]
         );
     }
 }

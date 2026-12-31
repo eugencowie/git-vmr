@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 pub use head::Head;
 #[cfg(test)]
 pub(crate) use runner::scripted::{Invocation, ScriptedFake};
-pub use runner::{GitRunner, SubprocessRunner};
+pub use runner::{GitRunner, RunContext, SubprocessRunner};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -42,12 +42,25 @@ impl Git
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>
     {
+        self.output_with(repo_path, args, RunContext::default())
+    }
+
+    pub(crate) fn output_with<I, S>(
+        &self,
+        repo_path: &Path,
+        args: I,
+        context: RunContext
+    ) -> Result<GitOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>
+    {
         let args = args
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect::<Vec<_>>();
 
-        self.runner.run_captured(repo_path, &args)
+        self.runner.run_captured_with(repo_path, &args, context)
     }
 
     pub(crate) fn stdout<I, S>(

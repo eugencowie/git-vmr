@@ -2,7 +2,10 @@ use crate::cli::{CliContext, SilentError};
 use crate::git::report::{
     FailureReport, Streams, SuccessReport, command_result
 };
-use crate::git::{Git, GitCommandResult, failure_message, skip_message};
+use crate::git::{
+    Git, GitCommandResult, RepoOutcome, RunContext, failure_message,
+    skip_message
+};
 use crate::render::{self, Rendered};
 use crate::vmr::{Declaration, Membership, Repo, RootUrl, Vmr};
 use anyhow::{Result, anyhow, bail};
@@ -95,7 +98,11 @@ fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
     let outcomes = missing
         .par_iter()
         .map(|declaration| git.clone_child(vmr.path(), declaration, &root_url))
-        .collect();
+        .collect::<Vec<_>>();
+    let local_url_blocked = outcomes.iter().any(|outcome| {
+        matches!(outcome, Ok(RepoOutcome::Failure(failure))
+            if failure.message.contains(LOCAL_URL_BLOCKED))
+    });
 
     // Report against every member repo, the new ones included
     let result =
@@ -105,7 +112,21 @@ fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
                 missing.iter().map(|declaration| declaration.path.as_str())
             )
         );
-    render::after(Ok(warnings), result)
+    let result = render::after(Ok(warnings), result);
+
+    // Say how to allow local URLs if git blocked one
+    if local_url_blocked
+    {
+        return render::after(
+            result,
+            Err(anyhow!(
+                "hint: git blocks child repo URLs that are local paths; to \
+                 allow them, run 'git config --global protocol.file.allow \
+                 always'"
+            ))
+        );
+    }
+    result
 }
 
 /// Clone a virtual monorepo into a new directory
@@ -180,6 +201,13 @@ fn guess_directory(repository: &str) -> Option<String>
     (!name.is_empty()).then_some(name)
 }
 
+/// Tells git that the user did not type the URL, as `git submodule` does, so
+/// that only the protocols they allow for that are used.
+const UNTRUSTED_URL: [(&str, &str); 1] = [("GIT_PROTOCOL_FROM_USER", "0")];
+
+/// How git words a local URL that [`UNTRUSTED_URL`] blocked.
+const LOCAL_URL_BLOCKED: &str = "transport 'file' not allowed";
+
 impl Git
 {
     /// Runs git clone with inherited stdio so credential prompts and
@@ -224,10 +252,22 @@ impl Git
                 return Ok(failure_message(&repo.path, format!("{error:#}"))),
         };
 
+        // Refuse to follow a symlink the root repo tracks out of the VMR
+        if repo.absolute_path.is_symlink()
+        {
+            return Ok(failure_message(
+                &repo.path,
+                "refusing to clone through a symlink".to_owned()
+            ));
+        }
+
         // Run git clone in the VMR root, capturing its output. Quiet drops
         // the "Cloning into" line, leaving the cause of a failure first
-        let output =
-            self.output(root, ["clone", "--quiet", url.as_str(), &repo.path])?;
+        let output = self.output_with(
+            root,
+            ["clone", "--quiet", "--", url.as_str(), &repo.path],
+            RunContext { env: &UNTRUSTED_URL, ..RunContext::default() }
+        )?;
 
         // Report outcome
         command_result(
@@ -267,7 +307,8 @@ mod tests
     {
         Invocation {
             path: path.to_path_buf(),
-            args: args.iter().map(Into::into).collect()
+            args: args.iter().map(Into::into).collect(),
+            stdin: Vec::new()
         }
     }
 
@@ -343,6 +384,7 @@ mod tests
                     [
                         "clone",
                         "--quiet",
+                        "--",
                         "https://host/org/backend.git",
                         "backend"
                     ],
@@ -354,6 +396,7 @@ mod tests
                     [
                         "clone",
                         "--quiet",
+                        "--",
                         "https://host/org/frontend.git",
                         "frontend"
                     ],
@@ -384,12 +427,14 @@ mod tests
             invocation(&root, &[
                 "clone",
                 "--quiet",
+                "--",
                 "https://host/org/backend.git",
                 "backend"
             ]),
             invocation(&root, &[
                 "clone",
                 "--quiet",
+                "--",
                 "https://host/org/frontend.git",
                 "frontend"
             ])
@@ -498,7 +543,13 @@ mod tests
                 .on_interactive(["clone", "https://host/vmr.git", "copy"], 0)
                 .on(ORIGIN, 0, "https://host/vmr.git\n", "")
                 .on(
-                    ["clone", "--quiet", "https://host/backend.git", "backend"],
+                    [
+                        "clone",
+                        "--quiet",
+                        "--",
+                        "https://host/backend.git",
+                        "backend"
+                    ],
                     0,
                     "",
                     ""
@@ -507,6 +558,7 @@ mod tests
                     [
                         "clone",
                         "--quiet",
+                        "--",
                         "https://host/frontend.git",
                         "frontend"
                     ],
@@ -570,7 +622,7 @@ mod tests
         fs::create_dir_all(tmp.path().join("backend/.git")).unwrap();
         let fake = Arc::new(
             ScriptedFake::new().on(ORIGIN, 0, "/srv/git/vmr\n", "").on(
-                ["clone", "--quiet", "/srv/git/api.git", "api"],
+                ["clone", "--quiet", "--", "/srv/git/api.git", "api"],
                 0,
                 "",
                 ""
@@ -588,7 +640,7 @@ mod tests
         // Assert
         assert_eq!(child_clones(&fake, tmp.path()), [invocation(
             tmp.path(),
-            &["clone", "--quiet", "/srv/git/api.git", "api"]
+            &["clone", "--quiet", "--", "/srv/git/api.git", "api"]
         )]);
         assert_eq!(rendered.stdout, "Cloned \x1b[90m(api)\x1b[0m\n");
     }

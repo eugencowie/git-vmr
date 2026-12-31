@@ -1,19 +1,42 @@
 use crate::git::GitOutput;
 use anyhow::{Context, Result};
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+
+/// What a captured git process gets besides its arguments.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunContext<'a>
+{
+    /// Environment variables to set.
+    pub env: &'a [(&'a str, &'a str)],
+    /// What it reads from stdin, which is empty otherwise.
+    pub stdin: &'a [u8]
+}
 
 /// The seam through which every git invocation passes. Two adapters satisfy
 /// it: [`SubprocessRunner`] in production and the scripted fake in tests.
 pub trait GitRunner: Send + Sync
 {
+    /// Runs git in a repo with `context`, capturing its output.
+    fn run_captured_with(
+        &self,
+        repo_path: &Path,
+        args: &[OsString],
+        context: RunContext
+    ) -> Result<GitOutput>;
+
     /// Runs git in a repo, capturing its output.
     fn run_captured(
         &self,
         repo_path: &Path,
         args: &[OsString]
-    ) -> Result<GitOutput>;
+    ) -> Result<GitOutput>
+    {
+        self.run_captured_with(repo_path, args, RunContext::default())
+    }
 
     /// Runs git with inherited stdio, for operations that prompt the user or
     /// stream progress. Git reports its own errors on stderr in this mode.
@@ -28,24 +51,50 @@ pub struct SubprocessRunner;
 
 impl GitRunner for SubprocessRunner
 {
-    fn run_captured(
+    fn run_captured_with(
         &self,
         repo_path: &Path,
-        args: &[OsString]
+        args: &[OsString],
+        context: RunContext
     ) -> Result<GitOutput>
     {
-        let output = Command::new("git")
+        // Describe the process
+        let mut command = Command::new("git");
+        command
             .arg("--no-optional-locks")
             .arg("-C")
             .arg(repo_path)
             .args(args)
-            .output()
-            .with_context(|| {
-                format!(
-                    "fatal: failed to invoke git for '{}'",
-                    repo_path.display()
-                )
-            })?;
+            .envs(context.env.iter().copied());
+
+        // Run it, feeding it from a thread of its own if it has anything to
+        // read: git can fill its output pipe before it has read all of it
+        let output = if context.stdin.is_empty()
+        {
+            command.output()
+        }
+        else
+        {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .and_then(|mut git| {
+                    let stdin = git.stdin.take();
+                    thread::scope(|scope| {
+                        // Git stops reading early only if it fails, which its
+                        // exit status and stderr tell better
+                        scope.spawn(move || {
+                            stdin.map(|mut pipe| pipe.write_all(context.stdin))
+                        });
+                        git.wait_with_output()
+                    })
+                })
+        }
+        .with_context(|| {
+            format!("fatal: failed to invoke git for '{}'", repo_path.display())
+        })?;
 
         Ok(GitOutput {
             status: output.status,
@@ -85,12 +134,14 @@ pub(crate) mod scripted
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    /// A recorded invocation: the repo path and args the caller passed.
+    /// A recorded invocation: the repo path, args and stdin the caller
+    /// passed.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) struct Invocation
     {
         pub path: PathBuf,
-        pub args: Vec<OsString>
+        pub args: Vec<OsString>,
+        pub stdin: Vec<u8>
     }
 
     struct Rule
@@ -178,12 +229,14 @@ pub(crate) mod scripted
             rules: &Mutex<Vec<Rule>>,
             kind: &str,
             path: &Path,
-            args: &[OsString]
+            args: &[OsString],
+            stdin: &[u8]
         ) -> (i32, Vec<u8>, Vec<u8>)
         {
             self.calls.lock().unwrap().push(Invocation {
                 path: path.to_owned(),
-                args: args.to_vec()
+                args: args.to_vec(),
+                stdin: stdin.to_vec()
             });
 
             let rules = rules.lock().unwrap();
@@ -206,14 +259,20 @@ pub(crate) mod scripted
 
     impl GitRunner for ScriptedFake
     {
-        fn run_captured(
+        fn run_captured_with(
             &self,
             repo_path: &Path,
-            args: &[OsString]
+            args: &[OsString],
+            context: RunContext
         ) -> Result<GitOutput>
         {
-            let (status, stdout, stderr) =
-                self.answer(&self.captured, "captured", repo_path, args);
+            let (status, stdout, stderr) = self.answer(
+                &self.captured,
+                "captured",
+                repo_path,
+                args,
+                context.stdin
+            );
             Ok(GitOutput { status: exit_status(status), stdout, stderr })
         }
 
@@ -227,7 +286,8 @@ pub(crate) mod scripted
                 &self.interactive,
                 "interactive",
                 working_dir,
-                args
+                args,
+                &[]
             );
             Ok(exit_status(status))
         }
@@ -235,13 +295,14 @@ pub(crate) mod scripted
 
     impl GitRunner for std::sync::Arc<ScriptedFake>
     {
-        fn run_captured(
+        fn run_captured_with(
             &self,
             repo_path: &Path,
-            args: &[OsString]
+            args: &[OsString],
+            context: RunContext
         ) -> Result<GitOutput>
         {
-            self.as_ref().run_captured(repo_path, args)
+            self.as_ref().run_captured_with(repo_path, args, context)
         }
 
         fn run_interactive(
@@ -304,6 +365,35 @@ mod tests
         // Assert
         assert!(output.status.success());
         assert!(output.stdout.starts_with(b"git version"));
+    }
+
+    #[test]
+    fn subprocess_runner_passes_the_context_to_git()
+    {
+        // Arrange: more input than a pipe holds
+        let stdin = b"blob\n".repeat(100_000);
+        let context = RunContext {
+            env: &[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "test.key"),
+                ("GIT_CONFIG_VALUE_0", "value")
+            ],
+            stdin: &stdin
+        };
+
+        // Act
+        let run = |command: &[&str]| {
+            let args = command.iter().map(OsString::from).collect::<Vec<_>>();
+            SubprocessRunner
+                .run_captured_with(Path::new("."), &args, context)
+                .unwrap()
+        };
+        let config = run(&["config", "--get", "test.key"]);
+        let echoed = run(&["stripspace"]);
+
+        // Assert
+        assert_eq!(config.stdout, b"value\n");
+        assert_eq!(echoed.stdout, stdin);
     }
 
     #[test]

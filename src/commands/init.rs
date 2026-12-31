@@ -99,7 +99,7 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
     let membership = Membership::read(&target_dir, &Manifest::default())?;
     let mut editor = ManifestEditor::new();
     let mut declared = Vec::new();
-    let unignored = IgnoreFiles::read(&target_dir)
+    let unignored = IgnoreFiles::read(&target_dir)?
         .unignored(git, membership.undeclared().iter().map(String::as_str))?;
     for name in membership.undeclared()
     {
@@ -132,7 +132,7 @@ pub fn run(context: &CliContext, args: &InitArgs) -> Result<Rendered>
     if !declared.is_empty()
     {
         let paths = declared.iter().map(RepoPath::as_str).collect::<Vec<_>>();
-        IgnoreFiles::read(&target_dir).ignore(&paths)?;
+        IgnoreFiles::read(&target_dir)?.ignore(&paths)?;
         for name in IgnoreFiles::NAMES
         {
             let _ = write!(files, " {name}");

@@ -10,9 +10,16 @@ impl RepoUrl
 {
     pub fn parse(url: String) -> Result<RepoUrl, String>
     {
+        // Require something to clone from
         if url.is_empty()
         {
             return Err("url must not be empty".to_owned());
+        }
+
+        // Git would take it for an option
+        if url.starts_with('-')
+        {
+            return Err("url must not start with '-'".to_owned());
         }
 
         Ok(RepoUrl(url))

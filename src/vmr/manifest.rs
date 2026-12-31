@@ -350,12 +350,18 @@ impl RepoPath
         ) && !path.contains(['/', '\\']);
 
         // Reject anything else, and the reserved names
-        if !single_name || path == ".git" || path == ".gitvmr"
+        if !single_name || is_reserved(&path)
         {
             return Err(format!(
                 "path '{path}' must be a single directory name, other than \
                  '.git' or '.gitvmr'"
             ));
+        }
+
+        // Git would take it for an option
+        if path.starts_with('-')
+        {
+            return Err(format!("path '{path}' must not start with '-'"));
         }
 
         Ok(RepoPath(path))
@@ -365,6 +371,18 @@ impl RepoPath
     {
         &self.0
     }
+}
+
+/// Whether some file system takes `name` for `.git` or `.gitvmr`: they can
+/// ignore case, and Windows also ignores trailing dots and spaces, reads what
+/// follows a colon as a stream of the file, and gives `.git` a short name.
+fn is_reserved(name: &str) -> bool
+{
+    let name = name.split(':').next().unwrap_or_default();
+    let name = name.trim_end_matches(['.', ' ']);
+    [".git", ".gitvmr", "git~1"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 impl TryFrom<String> for RepoPath
@@ -419,7 +437,20 @@ mod tests
     #[test]
     fn rejects_a_path_that_is_not_a_single_directory_name()
     {
-        for path in ["a/b", "", ".", "..", ".git", ".gitvmr", "/abs", "a\\b"]
+        for path in [
+            "a/b",
+            "",
+            ".",
+            "..",
+            ".git",
+            ".gitvmr",
+            "/abs",
+            "a\\b",
+            ".GIT",
+            ".git. .",
+            "GIT~1",
+            ".git::$INDEX_ALLOCATION"
+        ]
         {
             // Act
             let err = Manifest::parse(&format!(
@@ -448,6 +479,25 @@ mod tests
         let message = format!("{err:#}");
         assert!(message.contains("line 3"), "{message}");
         assert!(message.contains("url must not be empty"), "{message}");
+    }
+
+    #[test]
+    fn rejects_a_path_or_url_that_git_would_take_for_an_option()
+    {
+        for (declaration, message) in [
+            ("url = 'u'\npath = '-x'", "path '-x' must not start with '-'"),
+            ("path = 'x'\nurl = '--x=y'", "url must not start with '-'")
+        ]
+        {
+            // Act
+            let err = Manifest::parse(&format!("[repo.x]\n{declaration}\n"))
+                .unwrap_err();
+
+            // Assert
+            let error = format!("{err:#}");
+            assert!(error.contains("line 3"), "{error}");
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

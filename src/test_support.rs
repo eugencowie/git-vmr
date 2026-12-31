@@ -54,7 +54,7 @@ pub(crate) fn root_repo(dir: &Path, declared: &[&str], ignored: &[&str])
     fs::write(dir.join(".gitvmr"), manifest_text(declared)).unwrap();
 
     // Ignore child repos
-    IgnoreFiles::read(dir).ignore(ignored).unwrap();
+    IgnoreFiles::read(dir).unwrap().ignore(ignored).unwrap();
 }
 
 /// A manifest declaring `declared` (name = path).

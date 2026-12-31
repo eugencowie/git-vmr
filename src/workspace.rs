@@ -88,7 +88,7 @@ impl<'a> Workspace<'a>
         paths: impl Iterator<Item = &'p str>
     ) -> Result<Vec<&'p str>>
     {
-        IgnoreFiles::read(self.root()).unignored(self.git, paths)
+        IgnoreFiles::read(self.root())?.unignored(self.git, paths)
     }
 
     /// Warnings about the declared repos that are not cloned. Not load
@@ -341,7 +341,8 @@ fn load_warnings(git: &Git, root: &Path, manifest: &Manifest) -> Vec<String>
         .declarations()
         .iter()
         .map(|declaration| declaration.path.as_str());
-    match IgnoreFiles::read(root).unignored(git, declared)
+    match IgnoreFiles::read(root)
+        .and_then(|files| files.unignored(git, declared))
     {
         Ok(unignored) => warnings.extend(unignored.into_iter().map(|path| {
             format!(
@@ -426,9 +427,9 @@ mod tests
         let tmp = vmr_fixture();
         fs::write(tmp.path().join(".gitignore"), "/backend/\n/*/\n").unwrap();
         let fake = Arc::new(ScriptedFake::new().on(
-            ["check-ignore", "--", "frontend/"],
+            ["check-ignore", "-z", "--stdin"],
             0,
-            "frontend/\n",
+            "frontend/\0",
             ""
         ));
         let git = Git::with(Arc::clone(&fake));
@@ -440,6 +441,7 @@ mod tests
         assert!(workspace.warnings().is_empty());
         assert_eq!(fake.calls().len(), 1);
         assert_eq!(fake.calls()[0].path, tmp.path());
+        assert_eq!(fake.calls()[0].stdin, b"frontend/\0");
     }
 
     #[test]
@@ -449,7 +451,7 @@ mod tests
         let tmp = vmr_fixture();
         fs::remove_file(tmp.path().join(".gitignore")).unwrap();
         let git = Git::with(ScriptedFake::new().on(
-            ["check-ignore", "--", "backend/", "frontend/"],
+            ["check-ignore", "-z", "--stdin"],
             1,
             "",
             ""

@@ -784,3 +784,68 @@ fn branches_that_declare_repos_in_different_places_merge_cleanly()
         "/api/\n/docs/\n/server/\n/web/\n"
     );
 }
+
+#[test]
+fn add_keeps_ignore_files_that_are_not_utf_8()
+{
+    // Arrange
+    let tmp = empty_vmr();
+    let gitignore = tmp.path().join(".gitignore");
+    fs::write(&gitignore, b"# caf\xe9\r\n*.log\r\n")
+        .expect("failed to write .gitignore");
+    undeclared_repo(tmp.path(), "scratch", None);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "scratch"])
+        .assert()
+        .success();
+
+    // Assert: the new line ends like the others
+    assert_eq!(
+        fs::read(&gitignore).expect("failed to read .gitignore"),
+        b"# caf\xe9\r\n*.log\r\n/scratch/\r\n"
+    );
+}
+
+#[test]
+fn add_all_passes_over_an_ignored_repo_whatever_its_name()
+{
+    // Arrange: git quotes a name like this one in its output
+    let tmp = empty_vmr();
+    fs::write(tmp.path().join(".gitignore"), "caf*\n")
+        .expect("failed to write .gitignore");
+    undeclared_repo(tmp.path(), "caf\u{e9}", None);
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "-A"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn add_ignores_a_repo_named_like_a_pattern()
+{
+    // Arrange
+    let tmp = empty_vmr();
+    undeclared_repo(tmp.path(), "lib[1]", None);
+    commit_file(&tmp.path().join("lib[1]"), "README.md");
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["add", "lib[1]"])
+        .assert()
+        .success();
+
+    // Assert
+    assert_eq!(read(&tmp.path().join(".gitignore")), "/lib\\[1\\]/\n");
+    assert_eq!(
+        git_output(tmp.path(), ["status", "--porcelain", "--", "lib*"]),
+        ""
+    );
+}

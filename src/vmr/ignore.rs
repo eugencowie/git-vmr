@@ -1,6 +1,8 @@
-use crate::git::{Git, stderr};
+use crate::git::{Git, RunContext, stderr};
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// The root repo's ignore files, as git-vmr reads and writes them. For each
@@ -25,7 +27,8 @@ struct IgnoreFile
     name: &'static str,
     prefix: &'static str,
     path: PathBuf,
-    text: String
+    /// Bytes, as git reads them: the user's own lines can be in any encoding.
+    text: Vec<u8>
 }
 
 impl IgnoreFiles
@@ -34,20 +37,31 @@ impl IgnoreFiles
     pub const NAMES: [&'static str; 2] = [".gitignore", ".ignore"];
 
     /// The ignore files at `root`, each empty if it does not exist.
-    pub fn read(root: &Path) -> IgnoreFiles
+    pub fn read(root: &Path) -> Result<IgnoreFiles>
     {
         let [git, search] = Self::NAMES;
-        IgnoreFiles {
+        Ok(IgnoreFiles {
             root: root.to_path_buf(),
-            git: IgnoreFile::read(root, git, ""),
-            search: IgnoreFile::read(root, search, "!")
-        }
+            git: IgnoreFile::read(root, git, "")?,
+            search: IgnoreFile::read(root, search, "!")?
+        })
     }
 
-    /// The `.gitignore` line that ignores the child repo at `path`.
+    /// The `.gitignore` line that ignores the child repo at `path`, with the
+    /// characters that git or a search tool would take for a pattern escaped.
     pub fn line(path: &str) -> String
     {
-        format!("/{path}/")
+        let mut line = "/".to_owned();
+        for c in path.chars()
+        {
+            if "*?[]{}".contains(c)
+            {
+                line.push('\\');
+            }
+            line.push(c);
+        }
+        line.push('/');
+        line
     }
 
     /// Adds the lines that the child repos at `paths` lack, keeping the rest
@@ -62,6 +76,7 @@ impl IgnoreFiles
     /// the files as they are. Returns the names of the files that had any.
     pub fn unignore(mut self, paths: &[&str]) -> Result<Vec<&'static str>>
     {
+        // Remove them from each file, noting which had any
         let mut changed = Vec::new();
         for file in [&mut self.git, &mut self.search]
         {
@@ -92,13 +107,16 @@ impl IgnoreFiles
         }
 
         // Ask git about the rest; trailing slashes mark each path as a
-        // directory for pattern matching
-        let output = git.output(
+        // directory for pattern matching. Only with `--stdin` does git take
+        // and give paths as they are, rather than quoting unusual ones
+        let stdin = unlisted
+            .iter()
+            .map(|path| format!("{path}/\0"))
+            .collect::<String>();
+        let output = git.output_with(
             &self.root,
-            ["check-ignore", "--"]
-                .into_iter()
-                .map(str::to_owned)
-                .chain(unlisted.iter().map(|path| format!("{path}/")))
+            ["check-ignore", "-z", "--stdin"],
+            RunContext { stdin: stdin.as_bytes(), ..RunContext::default() }
         )?;
         if !matches!(output.status.code(), Some(0 | 1))
         {
@@ -109,26 +127,40 @@ impl IgnoreFiles
         }
 
         // Keep the paths git did not report as ignored
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let ignored = stdout
-            .lines()
-            .map(|line| line.trim_end_matches('/'))
-            .collect::<Vec<_>>();
+        let ignored = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|path| path.strip_suffix(b"/"))
+            .collect::<HashSet<_>>();
         Ok(unlisted
             .into_iter()
-            .filter(|path| !ignored.contains(path))
+            .filter(|path| !ignored.contains(path.as_bytes()))
             .collect())
     }
 }
 
 impl IgnoreFile
 {
-    fn read(root: &Path, name: &'static str, prefix: &'static str)
-    -> IgnoreFile
+    fn read(
+        root: &Path,
+        name: &'static str,
+        prefix: &'static str
+    ) -> Result<IgnoreFile>
     {
+        // Take a file that does not exist as empty, but no other failure:
+        // writing the file back would lose what it holds
         let path = root.join(name);
-        let text = fs::read_to_string(&path).unwrap_or_default();
-        IgnoreFile { name, prefix, path, text }
+        let text = match fs::read(&path)
+        {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) =>
+                return Err(error).with_context(|| {
+                    format!("fatal: failed to read '{}'", path.display())
+                }),
+        };
+
+        Ok(IgnoreFile { name, prefix, path, text })
     }
 
     /// The line for the child repo at `path`.
@@ -141,16 +173,18 @@ impl IgnoreFile
     fn has_line(&self, path: &str) -> bool
     {
         let line = self.line(path);
-        self.text.lines().any(|candidate| candidate.trim_end() == line)
+        self.text
+            .split(|byte| *byte == b'\n')
+            .any(|candidate| candidate.trim_ascii_end() == line.as_bytes())
     }
 
     /// Whether `line` has the form of a git-vmr line.
-    fn is_own(&self, line: &str) -> bool
+    fn is_own(&self, line: &[u8]) -> bool
     {
-        line.trim_end()
-            .strip_prefix(self.prefix)
-            .and_then(|line| line.strip_prefix('/')?.strip_suffix('/'))
-            .is_some_and(|path| !path.is_empty() && !path.contains('/'))
+        line.trim_ascii_end()
+            .strip_prefix(self.prefix.as_bytes())
+            .and_then(|line| line.strip_prefix(b"/")?.strip_suffix(b"/"))
+            .is_some_and(|path| !path.is_empty() && !path.contains(&b'/'))
     }
 
     /// Adds a line for each of `paths` that lacks one, and writes the file if
@@ -170,17 +204,23 @@ impl IgnoreFile
             return Ok(());
         }
 
-        // End an unterminated last line
-        if !self.text.is_empty() && !self.text.ends_with('\n')
+        // End an unterminated last line, as the first one ends
+        let first = self.text.split_inclusive(|byte| *byte == b'\n').next();
+        let ending = match first
         {
-            self.text.push('\n');
+            Some(line) if line.ends_with(b"\r\n") => "\r\n",
+            Some(_) | None => "\n"
+        };
+        if !self.text.is_empty() && !self.text.ends_with(b"\n")
+        {
+            self.text.extend_from_slice(ending.as_bytes());
         }
 
         // Insert each line among those that end the file
         let mut lines = self
             .text
-            .split_inclusive('\n')
-            .map(str::to_owned)
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(<[u8]>::to_vec)
             .collect::<Vec<_>>();
         for new in missing
         {
@@ -190,11 +230,12 @@ impl IgnoreFile
                 .map_or(0, |last| last + 1);
             let place = lines[start..]
                 .iter()
-                .position(|line| line.trim_end() > new.as_str())
+                .position(|line| line.trim_ascii_end() > new.as_bytes())
                 .map_or(lines.len(), |offset| start + offset);
-            lines.insert(place, format!("{new}\n"));
+            lines.insert(place, format!("{new}{ending}").into_bytes());
         }
 
+        // Write the file
         self.text = lines.concat();
         self.write()
     }
@@ -207,14 +248,18 @@ impl IgnoreFile
         let own = paths.iter().map(|path| self.line(path)).collect::<Vec<_>>();
         let kept = self
             .text
-            .split_inclusive('\n')
-            .filter(|line| !own.iter().any(|own| own == line.trim_end()))
-            .collect::<String>();
+            .split_inclusive(|byte| *byte == b'\n')
+            .filter(|line| {
+                !own.iter().any(|own| own.as_bytes() == line.trim_ascii_end())
+            })
+            .collect::<Vec<_>>()
+            .concat();
         if kept == self.text
         {
             return Ok(false);
         }
 
+        // Write the file
         self.text = kept;
         self.write()?;
         Ok(true)
@@ -232,6 +277,8 @@ impl IgnoreFile
 mod tests
 {
     use super::*;
+    use crate::git::ScriptedFake;
+    use std::sync::Arc;
 
     #[test]
     fn unignoring_removes_only_the_exact_lines()
@@ -243,7 +290,8 @@ mod tests
             .unwrap();
 
         // Act
-        let changed = IgnoreFiles::read(tmp.path()).unignore(&["api"]).unwrap();
+        let changed =
+            IgnoreFiles::read(tmp.path()).unwrap().unignore(&["api"]).unwrap();
 
         // Assert
         assert_eq!(changed, [".gitignore"]);
@@ -260,7 +308,8 @@ mod tests
         let tmp = tempfile::tempdir().unwrap();
 
         // Act
-        let changed = IgnoreFiles::read(tmp.path()).unignore(&["api"]).unwrap();
+        let changed =
+            IgnoreFiles::read(tmp.path()).unwrap().unignore(&["api"]).unwrap();
 
         // Assert
         assert!(changed.is_empty());
@@ -277,7 +326,10 @@ mod tests
         fs::write(&path, "/target/\n*.log\n/backend/\n/web/").unwrap();
 
         // Act
-        IgnoreFiles::read(tmp.path()).ignore(&["zed", "api", "docs"]).unwrap();
+        IgnoreFiles::read(tmp.path())
+            .unwrap()
+            .ignore(&["zed", "api", "docs"])
+            .unwrap();
 
         // Assert
         assert_eq!(
@@ -288,5 +340,44 @@ mod tests
             fs::read_to_string(tmp.path().join(".ignore")).unwrap(),
             "!/api/\n!/docs/\n!/zed/\n"
         );
+    }
+
+    #[test]
+    fn an_unreadable_ignore_file_is_not_taken_for_an_empty_one()
+    {
+        // Arrange: reading a directory fails, whoever runs the test
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".gitignore")).unwrap();
+
+        // Act
+        let err = IgnoreFiles::read(tmp.path()).err().unwrap();
+
+        // Assert
+        let message = format!("{err:#}");
+        assert!(message.starts_with("fatal: failed to read"), "{message}");
+    }
+
+    #[test]
+    fn unignored_matches_unusual_names_as_git_does()
+    {
+        // Arrange
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(ScriptedFake::new().on(
+            ["check-ignore", "-z", "--stdin"],
+            0,
+            "caf\u{e9}/\0",
+            ""
+        ));
+        let git = Git::with(Arc::clone(&fake));
+
+        // Act
+        let unignored = IgnoreFiles::read(tmp.path())
+            .unwrap()
+            .unignored(&git, ["caf\u{e9}", "a b"].into_iter())
+            .unwrap();
+
+        // Assert
+        assert_eq!(unignored, ["a b"]);
+        assert_eq!(fake.calls()[0].stdin, "caf\u{e9}/\0a b/\0".as_bytes());
     }
 }

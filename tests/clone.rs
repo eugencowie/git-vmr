@@ -281,3 +281,96 @@ fn clone_without_a_repository_fails_outside_a_vmr()
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::starts_with("fatal: not a virtual monorepo"));
 }
+
+#[test]
+fn clone_never_passes_a_url_to_git_as_an_option()
+{
+    // Arrange: git would run this URL as the command serving the clone
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let remote = tmp.path().join("remote");
+    fs::create_dir(&remote).expect("failed to create remote dir");
+    let source = root_source(&remote, &[("x", "--upload-pack=touch ran;")]);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .arg("clone")
+        .arg(&source)
+        .arg("copy")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("url must not start with '-'"));
+
+    // Assert
+    assert!(!tmp.path().join("copy/ran").exists());
+}
+
+#[test]
+fn clone_blocks_a_local_child_repo_url_that_git_does_not_allow()
+{
+    // Arrange: git's defaults, whatever the machine's own configuration
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let source = remote_vmr(tmp.path());
+    let config = tmp.path().join("gitconfig");
+    fs::write(&config, "").expect("failed to write config");
+    let clone = |args: &[&str], dir: &Path| {
+        let mut command = git_vmr();
+        command
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .current_dir(dir)
+            .arg("clone")
+            .args(args);
+        command
+    };
+
+    // Act + Assert: only the root repo is cloned
+    let source = source.to_str().expect("path should be UTF-8");
+    clone(&[source, "copy"], tmp.path()).assert().failure().stderr(
+        predicate::str::contains(
+            "hint: git blocks child repo URLs that are local paths; to allow \
+             them, run 'git config --global protocol.file.allow always'"
+        )
+    );
+    let copy = tmp.path().join("copy");
+    assert!(copy.join(".gitvmr").exists());
+    assert!(!copy.join("backend").exists());
+
+    // Act + Assert: the setting it suggests works
+    fs::write(&config, "[protocol \"file\"]\nallow = always\n")
+        .expect("failed to write config");
+    clone(&[], &copy).assert().success();
+    assert!(copy.join("backend/README.md").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn clone_refuses_to_follow_a_symlink_out_of_the_vmr()
+{
+    // Arrange: the root repo tracks a symlink where `backend` goes
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let source = remote_vmr(tmp.path());
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).expect("failed to create dir");
+    std::os::unix::fs::symlink(&outside, source.join("backend"))
+        .expect("failed to create symlink");
+    git(&source, ["add", "--force", "backend"]);
+    git(&source, ["commit", "--quiet", "-m", "Add symlink"]);
+
+    // Act
+    git_vmr()
+        .current_dir(tmp.path())
+        .arg("clone")
+        .arg(&source)
+        .arg("copy")
+        .assert()
+        .failure()
+        .stdout("Cloned (frontend)\n")
+        .stderr(predicate::str::contains(
+            "refusing to clone through a symlink (backend)"
+        ));
+
+    // Assert
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
