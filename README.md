@@ -49,7 +49,9 @@ path = "frontend"
 url = "../frontend.git"
 ```
 
-It never records which commit a child repo is at, so child repos stay independent: there are no detached heads, and no pins to update.
+Git blocks child repo URLs that are local paths, as it does for submodules. If you trust the root repo and need them, run `git config --global protocol.file.allow always`.
+
+The file never records which commit a child repo is at, so child repos stay independent: there are no detached heads, and no pins to update.
 
 ### Create a virtual monorepo
 
@@ -72,6 +74,8 @@ Anyone can now get the whole workspace with `git vmr clone <url>`.
 | Declare a repository you cloned or created inside the VMR | `git vmr add <path>` |
 | Stop treating a child repo as part of the VMR, keeping its directory | `git vmr rm --cached <path>` |
 | Clone the child repos that are declared but missing, for example after a pull | `git vmr clone` |
+
+In a worktree made with `git vmr worktree add`, `git vmr clone` clones a missing child repo into the main VMR and adds a worktree of it.
 
 `add` and `rm --cached` only stage the change to `.gitvmr`; commit it like any other. `git vmr add -A` never declares a repository, and mentions those it skipped. To keep one local without being reminded, add it to `.gitignore`.
 

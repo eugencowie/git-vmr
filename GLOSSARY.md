@@ -39,7 +39,7 @@ A Git repository below the first level of a VMR root, outside every child repo. 
 _Avoid_: embedded repo, sub-repo
 
 **Declare / undeclare**:
-Making a Git repository inside the VMR root a child repo, or ceasing to: declaring writes its manifest entry and ignore lines, undeclaring removes them, and either stages the change in the root repo. Both only happen to a repo the user names: declaring through `add`, undeclaring through `rm --cached` on a child root. `init` declares the repos already there.
+Making a Git repository inside the VMR root a child repo, or ceasing to: declaring writes its manifest entry and ignore lines, undeclaring removes them. Both only happen to a repo the user names, and stage the change in the root repo: declaring through `add`, undeclaring through `rm --cached` on a child root. The exception is `init`, which declares the repos already there and leaves staging to the user.
 _Avoid_: register, attach, adopt
 
 **Ignore lines**:

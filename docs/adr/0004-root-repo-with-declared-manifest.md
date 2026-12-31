@@ -1,6 +1,6 @@
 # A VMR is a root repo with a declared manifest
 
-A VMR was a plain directory outside Git whose child repos were discovered by scanning for subdirectories containing `.git`, so nothing about the VMR itself was versioned: membership could not be shared or cloned, and top-level files had no home. We made the VMR root a required Git repository — the root repo — which commits a `.gitvmr` manifest declaring each child repo by path and remote URL, and which takes part in every VMR operation, so a VMR behaves like a single Git repository. The manifest is authoritative and versions which repos belong, never which commits they are at: child repos stay independent.
+A VMR was a plain directory outside Git whose child repos were discovered by scanning for subdirectories containing `.git`, so nothing about the VMR itself was versioned: membership could not be shared or cloned, and top-level files had no home. We made the VMR root a required Git repository — the root repo — which commits a `.gitvmr` manifest declaring each child repo by name, path, and, optionally, remote URL, and which takes part in every VMR operation, so a VMR behaves like a single Git repository. The manifest is authoritative and versions which repos belong, never which commits they are at: child repos stay independent.
 
 ## Considered Options
 
