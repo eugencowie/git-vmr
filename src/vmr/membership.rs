@@ -1,5 +1,5 @@
-use super::{Declaration, Manifest, Repo, RepoKind};
-use crate::git::git_style_path;
+use super::{Declaration, Manifest, Repo, Vmr};
+use crate::git::{Git, git_style_path};
 use anyhow::{Context, Result, bail};
 use std::path::{Component, Path, PathBuf};
 use std::{fmt, fs, iter};
@@ -17,7 +17,7 @@ pub struct Membership
     undeclared: Vec<String>,
     /// Whether a path relative to the VMR root is a Git repository, asked
     /// when classifying root repo paths, below the first level only.
-    nested: Box<dyn Fn(&Path) -> bool>
+    nested: Box<dyn Fn(&Path) -> bool + Send + Sync>
 }
 
 impl fmt::Debug for Membership
@@ -49,8 +49,35 @@ pub enum Classification<'a>
     }
 }
 
+/// Where a child repo that one VMR root declares belongs at another.
+#[derive(Debug, PartialEq)]
+pub enum Place
+{
+    /// The other root has this copy of it.
+    Cloned(Repo),
+    /// It is not there, and would be cloned as this declares.
+    Absent(Declaration),
+    /// The other root declares the child repo called `by` where it would go.
+    Taken
+    {
+        by: String
+    }
+}
+
 impl Membership
 {
+    /// The membership of the VMR root at `root`, whose checkout may have no
+    /// usable manifest: then it declares nothing.
+    pub fn at(git: &Git, root: &Path) -> Result<Membership>
+    {
+        let manifest = match Vmr::at(root)
+        {
+            Ok(Some(vmr)) => vmr.manifest(git).unwrap_or_default(),
+            Ok(None) | Err(_) => Manifest::default()
+        };
+        Membership::read(root, &manifest)
+    }
+
     /// Reads `root`'s first level once and sorts the Git repositories
     /// there against `manifest`, probing the disk for nested repos as paths
     /// are classified.
@@ -84,7 +111,7 @@ impl Membership
         root: &Path,
         manifest: &Manifest,
         on_disk: impl IntoIterator<Item = String>,
-        nested: impl Fn(&Path) -> bool + 'static
+        nested: impl Fn(&Path) -> bool + Send + Sync + 'static
     ) -> Membership
     {
         // Split the repos on disk into declared and undeclared
@@ -159,16 +186,62 @@ impl Membership
         self
     }
 
+    /// Where the child repo that another VMR root of the same root repo
+    /// declares belongs at this one. Names tell child repos apart, as paths
+    /// can differ by branch; an undeclared repo has only its path.
+    pub fn place(&self, declaration: &Declaration) -> Place
+    {
+        // Look for a child repo with its name, cloned or not
+        let name = declaration.name.as_str();
+        if let Some(repo) =
+            self.children().iter().find(|repo| repo.name() == Some(name))
+        {
+            return Place::Cloned(repo.clone());
+        }
+        if let Some(missing) =
+            self.missing.iter().find(|missing| missing.name == name)
+        {
+            return Place::Absent(Declaration {
+                path: missing.path.clone(),
+                ..declaration.clone()
+            });
+        }
+
+        // Look at what is at its path: another child repo, or a repo that
+        // this root does not declare
+        let path = declaration.path.as_str();
+        let cloned = self
+            .children()
+            .iter()
+            .filter(|repo| repo.path == path)
+            .filter_map(Repo::name);
+        let missing = self
+            .missing
+            .iter()
+            .filter(|missing| declares(missing, path))
+            .map(|missing| missing.name.as_str());
+        if let Some(by) = cloned.chain(missing).next()
+        {
+            return Place::Taken { by: by.to_owned() };
+        }
+        if self.undeclared.iter().any(|name| name == path)
+        {
+            let root = &self.root().absolute_path;
+            return Place::Cloned(Repo::child(root, declaration));
+        }
+
+        Place::Absent(declaration.clone())
+    }
+
     /// The path of the child repo the manifest calls `name`, cloned or not.
     pub fn path_named(&self, name: &str) -> Option<&str>
     {
-        let cloned =
-            self.children().iter().filter_map(|repo| match &repo.kind
-            {
-                RepoKind::Child { name: own, .. } if own == name =>
-                    Some(repo.path.as_str()),
-                RepoKind::Child { .. } | RepoKind::Root => None
-            });
+        // Look among the cloned child repos, then the missing ones
+        let cloned = self
+            .children()
+            .iter()
+            .filter(|repo| repo.name() == Some(name))
+            .map(|repo| repo.path.as_str());
         let missing = self
             .missing
             .iter()
@@ -341,6 +414,7 @@ mod tests
 {
     use super::*;
     use crate::test_support::{manifest, repo};
+    use crate::vmr::RepoPath;
 
     fn repo_paths(repos: &[Repo]) -> Vec<&str>
     {
@@ -360,10 +434,53 @@ mod tests
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    fn nested(paths: &[&str]) -> impl Fn(&Path) -> bool + 'static
+    fn nested(paths: &[&str])
+    -> impl Fn(&Path) -> bool + Send + Sync + 'static
     {
         let paths = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
         move |path| paths.iter().any(|nested| nested == path)
+    }
+
+    #[test]
+    fn places_a_child_repo_by_its_name_then_by_its_path()
+    {
+        // Arrange: another branch can give any of these another path
+        let root = Path::new("/vmr");
+        let membership = Membership::new(
+            root,
+            &manifest(&["api", "backend"]),
+            on_disk(&["backend", "scratch"]),
+            nested(&[])
+        );
+        let declared = |name: &str, path: &str| Declaration {
+            name: name.to_owned(),
+            path: RepoPath::parse(path.to_owned()).unwrap(),
+            url: None
+        };
+
+        for (name, path, expected) in [
+            (
+                "backend",
+                "server",
+                Place::Cloned(repo("backend", root.join("backend")))
+            ),
+            ("api", "server", Place::Absent(declared("api", "api"))),
+            ("web", "backend", Place::Taken { by: "backend".to_owned() }),
+            ("web", "api", Place::Taken { by: "api".to_owned() }),
+            (
+                "web",
+                "scratch",
+                Place::Cloned(Repo::child(root, &declared("web", "scratch")))
+            ),
+            ("web", "web", Place::Absent(declared("web", "web")))
+        ]
+        {
+            // Act
+            let place = membership.place(&declared(name, path));
+
+            // Assert
+            assert_eq!(place, expected, "{name} at {path}");
+        }
     }
 
     #[test]

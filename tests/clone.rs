@@ -1,6 +1,9 @@
 mod common;
 
-use common::{commit_file, git, git_vmr, init_repo, write_commit};
+use common::{
+    TestVmr, commit_file, declare, git, git_output, git_vmr, init_repo,
+    write_commit
+};
 use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -373,4 +376,127 @@ fn clone_refuses_to_follow_a_symlink_out_of_the_vmr()
 
     // Assert
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+/// A VMR whose worktree root `wt` declares `api`, which its main root does
+/// not, with a source to clone it from.
+fn vmr_with_a_child_repo_only_its_worktree_root_declares() -> TestVmr
+{
+    // Make a worktree root
+    let fixture = TestVmr::with_repos(&["backend"]);
+    git_vmr()
+        .current_dir(fixture.path())
+        .args(["worktree", "add", "../wt"])
+        .assert()
+        .success();
+
+    // Declare `api` there, by the URL of a new source
+    let source = fixture.sibling("api-source");
+    init_repo(&source);
+    commit_file(&source, "README.md");
+    let wt = fixture.sibling("wt");
+    declare(&wt, &["api", "backend"]);
+    let manifest =
+        fs::read_to_string(wt.join(".gitvmr")).expect("failed to read");
+    fs::write(
+        wt.join(".gitvmr"),
+        manifest
+            .replace("file:///remotes/api.git", "SOURCE")
+            .replace("\"SOURCE\"", &format!("'{}'", source.display()))
+    )
+    .expect("failed to write manifest");
+    git(&wt, ["commit", "--quiet", "--all", "-m", "Declare api"]);
+
+    fixture
+}
+
+#[test]
+fn clone_in_a_worktree_root_adds_a_worktree_of_a_clone_in_the_main_root()
+{
+    // Arrange
+    let fixture = vmr_with_a_child_repo_only_its_worktree_root_declares();
+    let wt = fixture.sibling("wt");
+
+    // Act
+    git_vmr().current_dir(&wt).arg("clone").assert().success().stdout(
+        predicate::str::contains("Cloned into '")
+            .and(predicate::str::contains("new branch 'wt'"))
+    );
+
+    // Assert: both share a repo, and the worktree root can still be removed
+    assert!(fixture.repo("api").join(".git").is_dir());
+    assert!(wt.join("api/.git").is_file());
+    assert_eq!(git_output(&wt.join("api"), ["branch", "--show-current"]), "wt");
+    assert_eq!(
+        git_output(&wt.join("api"), ["for-each-ref", "--format=%(upstream)"])
+            .lines()
+            .filter(|upstream| upstream.contains("master"))
+            .count(),
+        1,
+        "only the default branch tracks the remote's"
+    );
+    git_vmr()
+        .current_dir(fixture.path())
+        .args(["worktree", "remove", "../wt"])
+        .assert()
+        .success();
+    assert!(!wt.exists());
+}
+
+#[test]
+fn clone_in_a_worktree_root_uses_a_repo_the_main_root_has()
+{
+    // Arrange: the main root holds `api`, and its remote has branch `wt`
+    let fixture = vmr_with_a_child_repo_only_its_worktree_root_declares();
+    let source = fixture.sibling("api-source");
+    git(&source, ["switch", "--quiet", "--create", "wt"]);
+    write_commit(&source, "wt.md", "wt\n", "wt");
+    git(fixture.path(), [
+        "clone",
+        "--quiet",
+        source.to_str().expect("path should be UTF-8"),
+        "api"
+    ]);
+    git(&fixture.repo("api"), ["switch", "--quiet", "--detach"]);
+    git(&fixture.repo("api"), ["branch", "--quiet", "-D", "wt"]);
+    let wt = fixture.sibling("wt");
+
+    // Act
+    git_vmr()
+        .current_dir(&wt)
+        .arg("clone")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cloned").not());
+
+    // Assert: it starts from the remote's branch
+    assert!(wt.join("api/wt.md").exists());
+    assert_eq!(
+        git_output(&wt.join("api"), [
+            "rev-parse",
+            "--abbrev-ref",
+            "wt@{upstream}"
+        ]),
+        "origin/wt"
+    );
+}
+
+#[test]
+fn clone_in_a_worktree_root_never_uses_another_child_repo_of_the_main_root()
+{
+    // Arrange: `api` is where the main root holds `backend`
+    let fixture = TestVmr::with_repos(&["backend"]);
+    git(fixture.path(), ["worktree", "add", "--quiet", "../wt"]);
+    let wt = fixture.sibling("wt");
+    fs::write(
+        wt.join(".gitvmr"),
+        "[repo.api]\npath = \"backend\"\nurl = \"/nowhere\"\n"
+    )
+    .expect("failed to write manifest");
+
+    // Act + Assert
+    git_vmr().current_dir(&wt).arg("clone").assert().failure().stderr(
+        predicate::str::contains("holds child repo 'backend' (backend)")
+    );
+    assert!(!wt.join("backend").exists());
 }

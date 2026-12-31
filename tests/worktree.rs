@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    TestVmr, commit_file, git, git_command, git_output, git_vmr, init_repo,
-    init_vmr, shown_dir, write_commit
+    TestVmr, commit_file, declare, git, git_command, git_output, git_vmr,
+    init_repo, init_vmr, shown_dir, write_commit
 };
 use predicates::prelude::*;
 use std::fs;
@@ -546,7 +546,7 @@ fn worktree_add_bad_inferred_branch_ref_does_not_skip_remaining_repos()
         .failure()
         .stdout(predicate::str::contains("frontend"))
         .stderr(
-            predicate::str::contains("failed to check branch 'wt'")
+            predicate::str::contains("failed to check 'refs/heads/wt'")
                 .and(predicate::str::contains("backend"))
         );
 
@@ -1824,4 +1824,85 @@ fn add_all_leaves_out_a_worktree_root_inside_the_vmr()
     // Assert
     assert_eq!(fs::read_to_string(vmr.join(".gitvmr")).unwrap(), manifest);
     assert_eq!(git_output(vmr, ["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn worktree_add_starts_from_the_worktree_root_it_runs_in()
+{
+    // Arrange: `wt` is ahead of the main root in every member repo
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    let wt = fixture.sibling("wt");
+    write_commit(&wt, "new.md", "new\n", "new");
+    write_commit(&wt.join("backend"), "new.md", "new\n", "new");
+
+    for args in [["worktree", "add", "../second"].as_slice(), &[
+        "worktree", "add", "-b", "third", "../third", "HEAD"
+    ]]
+    {
+        // Act
+        git_vmr().current_dir(&wt).args(args).assert().success();
+    }
+
+    // Assert
+    for root in ["second", "third"]
+    {
+        assert!(fixture.sibling(root).join("new.md").exists(), "{root}");
+        assert!(
+            fixture.sibling(root).join("backend/new.md").exists(),
+            "{root}"
+        );
+    }
+}
+
+#[test]
+fn worktree_add_uses_a_repo_on_disk_that_only_the_target_declares()
+{
+    // Arrange: `api` is in the main root, but only `feature` declares it
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    init_repo(&vmr.join("api"));
+    commit_file(&vmr.join("api"), "README.md");
+    git(vmr, ["switch", "--quiet", "--create", "feature"]);
+    declare(vmr, &["api", "backend"]);
+    git(vmr, ["commit", "--quiet", "--all", "-m", "Declare api"]);
+    git(vmr, ["switch", "--quiet", "master"]);
+
+    // Act
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "add", "../feature"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not cloned").not());
+
+    // Assert
+    assert_worktree_root(&fixture.sibling("feature"), &["api", "backend"]);
+}
+
+#[test]
+fn worktree_move_finishes_an_interrupted_move_into_a_directory()
+{
+    // Arrange: the child worktrees' records still name the old location
+    let fixture = TestVmr::with_repos(&["backend"]);
+    let vmr = fixture.path();
+    add_worktrees(vmr);
+    fs::create_dir(fixture.sibling("dir")).expect("failed to create dir");
+    git(vmr, ["worktree", "move", "../wt", "../dir"]);
+
+    // Act
+    git_vmr()
+        .current_dir(vmr)
+        .args(["worktree", "move", "../wt", "../dir"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    // Assert
+    assert_worktree_root(&fixture.sibling("dir/wt"), &["backend"]);
+    assert!(
+        !git_output(&vmr.join("backend"), ["worktree", "list"])
+            .contains("prunable")
+    );
 }

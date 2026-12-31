@@ -298,3 +298,27 @@ fn merge_runs_in_the_child_repos_the_merged_manifest_declares()
     assert!(branch_contains_head(&tmp.path().join("api"), "feature"));
     assert!(branch_contains_head(&tmp.path().join("backend"), "feature"));
 }
+
+#[test]
+fn merge_that_stops_without_a_manifest_says_how_to_abort()
+{
+    // Arrange: `bare` drops the manifest and conflicts elsewhere
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &[]);
+    git(tmp.path(), ["checkout", "--quiet", "-b", "bare"]);
+    git(tmp.path(), ["rm", "--quiet", ".gitvmr"]);
+    write_commit(tmp.path(), "conflict.txt", "bare\n", "bare");
+    git(tmp.path(), ["checkout", "--quiet", "master"]);
+    write_commit(tmp.path(), "conflict.txt", "master\n", "master");
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["merge", "bare"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "no child repo was changed\n\
+             hint: use 'git merge --abort' in the root repo to go back"
+        ));
+}

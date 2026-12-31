@@ -2,6 +2,7 @@ mod branch;
 mod head;
 pub(crate) mod report;
 mod runner;
+mod worktree;
 
 use crate::vmr::Repo;
 use anyhow::{Result, bail};
@@ -12,6 +13,7 @@ pub use runner::{GitRunner, RunContext, SubprocessRunner};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::ExitStatus;
+pub(crate) use worktree::{ListedWorktree, comparable_path, main_path};
 
 /// The deep git module: every operation is a method, and every invocation
 /// flows through the [`GitRunner`] seam owned here.
@@ -181,6 +183,12 @@ pub enum RepoOutcome
 }
 
 pub type GitCommandResult = Result<RepoOutcome>;
+
+/// Whether the operation ran and succeeded.
+pub(crate) fn succeeded(result: &GitCommandResult) -> bool
+{
+    matches!(result, Ok(RepoOutcome::Success(_)))
+}
 
 pub(crate) fn git_style_path(path: &Path) -> String
 {

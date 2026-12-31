@@ -1,9 +1,11 @@
 mod declaring;
 mod routing;
 
-use crate::git::{Git, GitCommandResult, RepoOutcome};
+use crate::git::{Git, GitCommandResult, succeeded};
 use crate::render::{self, Rendered};
-use crate::vmr::{Classification, IgnoreFiles, Manifest, Membership, Vmr};
+use crate::vmr::{
+    Classification, Declaration, IgnoreFiles, Manifest, Membership, Place, Vmr
+};
 pub use crate::vmr::{Repo, RepoKind};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
@@ -81,6 +83,12 @@ impl<'a> Workspace<'a>
         self.membership.undeclared()
     }
 
+    /// Where a child repo that another VMR root declares belongs at this one.
+    pub fn place(&self, declaration: &Declaration) -> Place
+    {
+        self.membership.place(declaration)
+    }
+
     /// Those of `paths`, directories at the VMR root, that the root repo does
     /// not ignore.
     pub fn unignored<'p>(
@@ -118,7 +126,7 @@ impl<'a> Workspace<'a>
         // Run it in the root repo
         let root = &self.members()[0];
         let root_outcome = op(self.git, root);
-        let moved = matches!(root_outcome, Ok(RepoOutcome::Success(_)));
+        let moved = succeeded(&root_outcome);
 
         // Read the resulting membership, stopping if there is none
         let reread = Vmr::at(self.root()).and_then(|vmr| {
@@ -132,14 +140,18 @@ impl<'a> Workspace<'a>
             Ok(reread) => reread,
             Err(error) =>
             {
-                let hint = if moved
+                // An operation that stopped partway is undone by aborting it
+                let undo = if moved
                 {
-                    format!("\nhint: use '{undo}' in the root repo to go back")
+                    Some(undo)
                 }
                 else
                 {
-                    String::new()
+                    self.git.abort_command(self.root())
                 };
+                let hint = undo.map_or_else(String::new, |undo| {
+                    format!("\nhint: use '{undo}' in the root repo to go back")
+                });
                 return render::after(
                     render::outcomes(vec![root_outcome], [root.path.as_str()]),
                     Err(anyhow!("{error:#}\nno child repo was changed{hint}"))
@@ -288,6 +300,22 @@ impl<'a> Workspace<'a>
     fn router(&self) -> Router<'_>
     {
         Router::new(&self.membership, &self.working_dir)
+    }
+}
+
+impl Git
+{
+    /// The git command that aborts the merge or rebase the repo at `path` is
+    /// in the middle of, if it is in one.
+    fn abort_command(&self, path: &Path) -> Option<&'static str>
+    {
+        [
+            ("MERGE_HEAD", "git merge --abort"),
+            ("REBASE_HEAD", "git rebase --abort")
+        ]
+        .into_iter()
+        .find(|(head, _)| self.ref_exists(path, head).unwrap_or(false))
+        .map(|(_, command)| command)
     }
 }
 

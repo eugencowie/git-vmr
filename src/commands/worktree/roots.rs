@@ -2,14 +2,13 @@ use crate::git::report::{
     FailureReport, OnEmpty, Streams, SuccessReport, command_result
 };
 use crate::git::{
-    Git, GitCommandResult, Head, RepoOutcome, git_path_arg, git_style_path,
-    skip_message
+    Git, GitCommandResult, Head, ListedWorktree, comparable_path, git_path_arg,
+    main_path, skip_message, succeeded
 };
 use crate::render::{self, Rendered, outcomes};
-use crate::vmr::{Membership, RepoKind, Vmr};
+use crate::vmr::{Declaration, Manifest, Membership, Place, RepoKind, Vmr};
 use crate::workspace::{Repo, Workspace};
 use anyhow::{Context, Result, anyhow, bail};
-use path_clean::PathClean;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -41,6 +40,9 @@ pub enum BranchFate
     ForceDelete
 }
 
+// The lifecycle runs against real repositories in tests/worktree.rs: what it
+// depends on is how git treats worktrees inside worktrees.
+
 /// The worktree roots of one VMR: the root repo's worktrees, each holding a
 /// child worktree per child repo at `<root>/<child repo path>`. Owns that
 /// layout and the materialize → move → dissolve lifecycle.
@@ -52,8 +54,11 @@ pub struct WorktreeRoots<'a>
     /// The root repo, where git is run on its worktrees: its main one, as
     /// the one a command was invoked from may be the one it removes.
     root_repo: Repo,
-    /// Where each child repo is checked out: the main VMR root, or the VMR
-    /// root the command was invoked from for one declared only there.
+    /// The VMR root the command was invoked from.
+    workspace: &'a Workspace<'a>,
+    /// What the main VMR root holds, if it is another one that can be read.
+    main: Option<Membership>,
+    /// The child repos cloned at either, each once.
     children: Vec<Repo>
 }
 
@@ -68,27 +73,31 @@ impl<'a> WorktreeRoots<'a>
         let roots = git.worktree_list(workspace.root())?;
         let main = main_path(&roots, workspace.root());
 
-        // Take the child repos of the main root, then any others declared
-        // where the command was invoked. The main root's checkout may have no
-        // manifest to read
-        let mut children = Vec::new();
-        if comparable_path(main) != comparable_path(workspace.root())
-            && let Ok(Some(vmr)) = Vmr::at(main)
-            && let Ok(manifest) = vmr.manifest(git)
+        // Read the main root unless the command was invoked from it
+        let is_main =
+            comparable_path(main) == comparable_path(workspace.root());
+        let main_membership =
+            (!is_main).then(|| Membership::at(git, main).ok()).flatten();
+
+        // Take the child repos of the root the command was invoked from,
+        // then any others the main one has
+        let mut children = workspace.children().to_vec();
+        for repo in main_membership.iter().flat_map(Membership::children)
         {
-            children.extend_from_slice(
-                Membership::read(vmr.path(), &manifest)?.children()
-            );
-        }
-        for repo in workspace.children()
-        {
-            if !children.iter().any(|known| name(known) == name(repo))
+            if !children.iter().any(|known| known.name() == repo.name())
             {
                 children.push(repo.clone());
             }
         }
 
-        Ok(WorktreeRoots { git, root_repo: Repo::root(main), roots, children })
+        Ok(WorktreeRoots {
+            git,
+            root_repo: Repo::root(main),
+            roots,
+            workspace,
+            main: main_membership,
+            children
+        })
     }
 
     /// How many member repos a complete VMR root holds.
@@ -99,7 +108,9 @@ impl<'a> WorktreeRoots<'a>
 
     /// Materializes a worktree root at `target`: a worktree of the root repo,
     /// then a child worktree for each child repo that worktree's manifest
-    /// declares. With no explicit branch or commit-ish, the branch is
+    /// declares. Each starts from what the VMR root the command was invoked
+    /// from has checked out, or from the main root's copy of a child repo
+    /// that is not there. With no explicit branch or commit-ish, the branch is
     /// inferred from the target's basename: each member repo checks the
     /// inferred branch out if it already has it, and creates it otherwise.
     pub fn add(
@@ -129,7 +140,8 @@ impl<'a> WorktreeRoots<'a>
         };
 
         // Add the root repo's worktree, and nothing else if that fails
-        let added = self.git.worktree_add(&self.root_repo, target, &mode);
+        let from = Repo::root(self.workspace.root());
+        let added = self.git.worktree_add_as(&from, target, &mode);
         if !succeeded(&added)
         {
             let children = self.children.iter().map(|repo| repo.path.as_str());
@@ -139,8 +151,8 @@ impl<'a> WorktreeRoots<'a>
             );
         }
 
-        // Read its manifest, which may differ from the main root's
-        let declarations = match checked_out_manifest(self.git, target)
+        // Read its manifest, which may differ from this root's
+        let manifest = match checked_out_manifest(self.git, target)
         {
             Ok(manifest) => manifest,
             Err(error) =>
@@ -151,23 +163,19 @@ impl<'a> WorktreeRoots<'a>
         };
 
         // Add a child worktree for each child repo it declares, at the path
-        // it declares, matching by name since paths can differ by branch
+        // it declares
+        let declarations = manifest.declarations();
         let children = declarations
             .par_iter()
-            .map(|declared| {
-                let Some(repo) = self
-                    .children
-                    .iter()
-                    .find(|repo| name(repo) == name(declared))
+            .map(|declaration| {
+                let path = declaration.path.as_str();
+                let Some(repo) = self.cloned(declaration)
                 else
                 {
-                    return Ok(skip_message(
-                        &declared.path,
-                        "not cloned".to_owned()
-                    ));
+                    return Ok(skip_message(path, "not cloned".to_owned()));
                 };
-                let repo = Repo { path: declared.path.clone(), ..repo.clone() };
-                self.git.worktree_add(&repo, &declared.absolute_path, &mode)
+                let repo = Repo { path: path.to_owned(), ..repo };
+                self.git.worktree_add_as(&repo, &target.join(path), &mode)
             })
             .collect::<Vec<_>>();
 
@@ -176,9 +184,23 @@ impl<'a> WorktreeRoots<'a>
             [added].into_iter().chain(children).collect(),
             declarations
                 .iter()
-                .map(|repo| repo.path.as_str())
+                .map(|declaration| declaration.path.as_str())
                 .chain([self.root_repo.path.as_str()])
         )
+    }
+
+    /// The repo `declaration` declares, at the VMR root the command was
+    /// invoked from or else at the main one.
+    fn cloned(&self, declaration: &Declaration) -> Option<Repo>
+    {
+        let places = [self.workspace.place(declaration)]
+            .into_iter()
+            .chain(self.main.iter().map(|main| main.place(declaration)));
+        places.into_iter().find_map(|place| match place
+        {
+            Place::Cloned(repo) => Some(repo),
+            Place::Absent(_) | Place::Taken { .. } => None
+        })
     }
 
     /// Dissolves the worktree root at `target`: removes its child worktrees,
@@ -276,13 +298,18 @@ impl<'a> WorktreeRoots<'a>
     ) -> Result<Rendered>
     {
         // Resume a move whose child worktrees were not all repaired
+        let inside = source.file_name().map(|name| destination.join(name));
         if !source.exists()
             && self.linked_root(source).is_err()
-            && self.linked_root(destination).is_ok()
+            && let Some(moved) = inside
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([destination])
+                .find(|path| self.linked_root(path).is_ok())
         {
             let children = self.child_worktrees(source)?;
             return outcomes(
-                self.repair(&children, destination),
+                self.repair(&children, moved),
                 self.scope(&children)
             );
         }
@@ -304,11 +331,7 @@ impl<'a> WorktreeRoots<'a>
         // Move into an existing directory, as git does
         let destination = if destination.is_dir()
         {
-            destination.join(
-                source
-                    .file_name()
-                    .context("fatal: worktree path must have a basename")?
-            )
+            inside.context("fatal: worktree path must have a basename")?
         }
         else
         {
@@ -417,12 +440,20 @@ impl<'a> WorktreeRoots<'a>
             .map(|entry| entry.path())
             .filter(|path| path.join(".git").exists());
         let known = self.children.iter().map(|repo| repo.absolute_path.clone());
-        let listed = on_disk
+        let mut listed = on_disk
             .chain(known)
             .collect::<Vec<_>>()
             .par_iter()
             .map(|path| self.git.worktree_list(path))
             .collect::<Result<Vec<_>>>()?;
+
+        // List those of undeclared repos too, which another branch may
+        // declare. One that is broken is no concern of this command
+        listed.par_extend(
+            self.undeclared()
+                .par_iter()
+                .filter_map(|path| self.git.worktree_list(path).ok())
+        );
 
         // Keep each worktree directly inside the root, once
         let wanted = comparable_path(root);
@@ -480,6 +511,22 @@ impl<'a> WorktreeRoots<'a>
         Ok(children.into_values().collect())
     }
 
+    /// The undeclared repos at the VMR root the command was invoked from and
+    /// at the main one.
+    fn undeclared(&self) -> Vec<PathBuf>
+    {
+        let here = self
+            .workspace
+            .undeclared()
+            .iter()
+            .map(|name| self.workspace.root().join(name));
+        let main = self.main.iter().flat_map(|main| {
+            let root = &main.root().absolute_path;
+            main.undeclared().iter().map(|name| root.join(name))
+        });
+        here.chain(main).collect()
+    }
+
     /// Points each child repo at its worktree inside the VMR root moved to
     /// `destination`, except one whose directory was already gone.
     fn repair(
@@ -518,9 +565,9 @@ struct ChildWorktree
     worktree: ListedWorktree
 }
 
-/// The child repos declared by the manifest checked out at `target`, placed
-/// there. Fails if it has none, or an invalid one.
-fn checked_out_manifest(git: &Git, target: &Path) -> Result<Vec<Repo>>
+/// The manifest checked out at `target`. Fails if there is none, or an invalid
+/// one.
+fn checked_out_manifest(git: &Git, target: &Path) -> Result<Manifest>
 {
     // Find the manifest
     let vmr = Vmr::at(target)?.ok_or_else(|| {
@@ -532,38 +579,8 @@ fn checked_out_manifest(git: &Git, target: &Path) -> Result<Vec<Repo>>
         )
     })?;
 
-    // Place the child repos it declares
-    Ok(vmr
-        .manifest(git)?
-        .declarations()
-        .iter()
-        .map(|declaration| Repo::child(vmr.path(), declaration))
-        .collect())
-}
-
-/// The path of the main worktree, or of the repository itself if it is bare.
-/// Git lists it first, and always lists it.
-fn main_path<'p>(
-    worktrees: &'p [ListedWorktree],
-    fallback: &'p Path
-) -> &'p Path
-{
-    worktrees.first().map_or(fallback, |main| &main.path)
-}
-
-/// The name the manifest gives a child repo.
-fn name(repo: &Repo) -> Option<&str>
-{
-    match &repo.kind
-    {
-        RepoKind::Root => None,
-        RepoKind::Child { name, .. } => Some(name)
-    }
-}
-
-fn succeeded(result: &GitCommandResult) -> bool
-{
-    matches!(result, Ok(RepoOutcome::Success(_)))
+    // Read it
+    vmr.manifest(git)
 }
 
 enum AddMode
@@ -577,34 +594,11 @@ enum AddMode
     InferredBranch(String)
 }
 
-/// Resolves symlinks, and on Windows short (`RUNNER~1`) and verbatim
-/// spellings, so a user's path compares equal to the one git reports. A path
-/// that no longer exists is resolved as far as its nearest ancestor that does.
-fn comparable_path(path: &Path) -> PathBuf
-{
-    // Resolve the longest part that exists, and keep the rest as it is
-    let path = path.clean();
-    let resolved = path.ancestors().find_map(|ancestor| {
-        let rest = path.strip_prefix(ancestor).ok()?;
-        let resolved = ancestor.canonicalize().ok()?;
-        Some(resolved.join(rest))
-    });
-    resolved.unwrap_or(path)
-}
-
-/// One record of `git worktree list`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ListedWorktree
-{
-    path: PathBuf,
-    /// `None` for a bare repo.
-    head: Option<Head>,
-    locked: bool
-}
-
 impl Git
 {
-    fn worktree_add(
+    /// Adds a worktree of `repo` at `target` that checks out what `mode`
+    /// says.
+    fn worktree_add_as(
         &self,
         repo: &Repo,
         target: &Path,
@@ -624,29 +618,13 @@ impl Git
             AddMode::InferredBranch(branch) => (Some(branch.as_str()), None)
         };
 
-        // Build arguments
-        let mut args = vec![OsString::from("worktree"), OsString::from("add")];
-        if let Some(branch) = branch
-        {
-            args.push(OsString::from("-b"));
-            args.push(OsString::from(branch));
-        }
-        args.push(git_path_arg(target));
-        if let Some(commit_ish) = commit_ish
-        {
-            args.push(OsString::from(commit_ish));
-        }
-
         // Run git worktree add
-        let output = self.output(&repo.absolute_path, args)?;
-        command_result(
+        let options = branch.map(|branch| ["-b", branch]);
+        self.worktree_add(
             repo,
-            &output,
-            SuccessReport::line(
-                Streams::StderrThenStdout,
-                OnEmpty::Text("git worktree add succeeded")
-            ),
-            FailureReport::last_stderr_line("git worktree add failed")
+            target,
+            options.as_slice().as_flattened(),
+            commit_ish
         )
     }
 
@@ -737,31 +715,6 @@ impl Git
         )?;
         Ok(!status.is_empty())
     }
-
-    /// Lists the worktrees of the repo at `path`, its main one first.
-    fn worktree_list(&self, path: &Path) -> Result<Vec<ListedWorktree>>
-    {
-        // Run git worktree list
-        let output =
-            self.output(path, ["worktree", "list", "--porcelain", "-z"])?;
-        if !output.status.success()
-        {
-            bail!(
-                "fatal: failed to list worktrees of '{}': {}",
-                path.display(),
-                Streams::StderrThenStdout
-                    .first_line(&output, "git worktree list failed")
-            );
-        }
-
-        // Parse its records
-        parse_worktree_list(&output.stdout).with_context(|| {
-            format!(
-                "fatal: malformed worktree list for '{}'",
-                git_style_path(path)
-            )
-        })
-    }
 }
 
 /// A worktree subcommand with `force` force flags.
@@ -770,166 +723,4 @@ fn forced(subcommand: &str, force: u8) -> impl Iterator<Item = OsString>
     [OsString::from(subcommand)]
         .into_iter()
         .chain((0..force).map(|_| OsString::from("-f")))
-}
-
-/// Parses NUL-separated `git worktree list --porcelain -z` output, in which
-/// an empty field ends each record.
-fn parse_worktree_list(output: &[u8]) -> Result<Vec<ListedWorktree>>
-{
-    let mut worktrees = Vec::new();
-    let mut record = WorktreeRecord::default();
-
-    for field in output.split(|byte| *byte == 0)
-    {
-        // Finish the record at its end
-        if field.is_empty()
-        {
-            if record != WorktreeRecord::default()
-            {
-                worktrees.push(std::mem::take(&mut record).finish()?);
-            }
-            continue;
-        }
-
-        // Read an attribute: a label, and for some a value
-        let field = String::from_utf8_lossy(field);
-        let (label, value) = field.split_once(' ').unwrap_or((&field, ""));
-        match label
-        {
-            "worktree" => record.path = Some(PathBuf::from(value)),
-            "HEAD" => record.head = Some(value.to_owned()),
-            "branch" =>
-                record.branch = Some(
-                    value
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(value)
-                        .to_owned()
-                ),
-            "bare" => record.bare = true,
-            "locked" => record.locked = true,
-            _ =>
-            {}
-        }
-    }
-
-    Ok(worktrees)
-}
-
-#[derive(Default, Eq, PartialEq)]
-struct WorktreeRecord
-{
-    path: Option<PathBuf>,
-    head: Option<String>,
-    branch: Option<String>,
-    bare: bool,
-    locked: bool
-}
-
-impl WorktreeRecord
-{
-    fn finish(self) -> Result<ListedWorktree>
-    {
-        // Require a path, and a head unless the repo is bare
-        let path = self.path.context("missing worktree path")?;
-        let head = match self.head
-        {
-            Some(head) => Some(Head::from_worktree_record(self.branch, &head)),
-            None if self.bare => None,
-            None => bail!("missing HEAD")
-        };
-
-        Ok(ListedWorktree { path, head, locked: self.locked })
-    }
-}
-
-#[cfg(test)]
-mod tests
-{
-    use super::*;
-
-    // The lifecycle runs against real repositories in tests/worktree.rs:
-    // what it depends on is how git treats worktrees inside worktrees.
-
-    #[test]
-    fn parses_every_kind_of_worktree_record()
-    {
-        // Act
-        let worktrees = parse_worktree_list(
-            b"worktree /bare\0bare\0\0\
-              worktree /wt\0HEAD 0123456789\0branch refs/heads/a/b\0\0\
-              worktree /with space\0HEAD 0123456789\0detached\0\
-              locked on a stick\0prunable gone\0\0"
-        )
-        .unwrap();
-
-        // Assert
-        assert_eq!(worktrees, [
-            ListedWorktree {
-                path: PathBuf::from("/bare"),
-                head: None,
-                locked: false
-            },
-            ListedWorktree {
-                path: PathBuf::from("/wt"),
-                head: Some(Head::Branch("a/b".to_owned())),
-                locked: false
-            },
-            ListedWorktree {
-                path: PathBuf::from("/with space"),
-                head: Some(Head::Detached("01234567".to_owned())),
-                locked: true
-            }
-        ]);
-    }
-
-    #[test]
-    fn rejects_a_malformed_worktree_record()
-    {
-        for (output, message) in [
-            (b"worktree /wt\0\0".as_slice(), "missing HEAD"),
-            (b"HEAD 0123\0\0", "missing worktree path")
-        ]
-        {
-            // Act
-            let err = parse_worktree_list(output).unwrap_err();
-
-            // Assert
-            assert_eq!(err.to_string(), message);
-        }
-    }
-
-    #[test]
-    fn compares_paths_that_no_longer_exist()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let canonical = tmp.path().canonicalize().unwrap();
-
-        // Act + Assert
-        for name in ["", "gone", "gone/child"]
-        {
-            assert_eq!(
-                comparable_path(&tmp.path().join("x/..").join(name)),
-                canonical.join(name).clean()
-            );
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn compares_missing_paths_through_a_symlink()
-    {
-        // Arrange
-        let tmp = tempfile::tempdir().unwrap();
-        let real = tmp.path().join("real");
-        let link = tmp.path().join("link");
-        fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        // Act + Assert
-        assert_eq!(
-            comparable_path(&link.join("gone/child")),
-            comparable_path(&real.join("gone/child"))
-        );
-    }
 }

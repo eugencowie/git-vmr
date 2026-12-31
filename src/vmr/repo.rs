@@ -51,6 +51,16 @@ impl Repo
             }
         }
     }
+
+    /// The name the manifest gives a child repo. The root repo has none.
+    pub fn name(&self) -> Option<&str>
+    {
+        match &self.kind
+        {
+            RepoKind::Root => None,
+            RepoKind::Child { name, .. } => Some(name)
+        }
+    }
 }
 
 /// The root repo first, then child repos by path. Sorting by path alone

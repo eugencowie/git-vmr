@@ -246,3 +246,26 @@ fn rebase_uses_nested_working_dir_and_global_c_option_for_discovery()
     assert_ne!(head(&frontend), before);
     assert!(head_contains(&frontend, "origin/main"));
 }
+
+#[test]
+fn rebase_that_stops_without_a_manifest_says_how_to_abort()
+{
+    // Arrange: `bare` drops the manifest and conflicts elsewhere
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    init_vmr(tmp.path(), &[]);
+    git(tmp.path(), ["checkout", "--quiet", "-b", "bare"]);
+    git(tmp.path(), ["rm", "--quiet", ".gitvmr"]);
+    write_commit(tmp.path(), "conflict.txt", "bare\n", "bare");
+    git(tmp.path(), ["checkout", "--quiet", "master"]);
+    write_commit(tmp.path(), "conflict.txt", "master\n", "master");
+
+    // Act + Assert
+    git_vmr()
+        .current_dir(tmp.path())
+        .args(["rebase", "bare"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "hint: use 'git rebase --abort' in the root repo to go back"
+        ));
+}

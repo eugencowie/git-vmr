@@ -3,11 +3,11 @@ use crate::git::report::{
     FailureReport, Streams, SuccessReport, command_result
 };
 use crate::git::{
-    Git, GitCommandResult, RepoOutcome, RunContext, failure_message,
-    skip_message
+    Git, GitCommandResult, Head, RepoOutcome, RunContext, comparable_path,
+    failure_message, main_path, skip_message, succeeded
 };
 use crate::render::{self, Rendered};
-use crate::vmr::{Declaration, Membership, Repo, RootUrl, Vmr};
+use crate::vmr::{Declaration, Membership, Place, Repo, RootUrl, Vmr};
 use anyhow::{Result, anyhow, bail};
 use path_clean::PathClean;
 use rayon::prelude::*;
@@ -75,7 +75,9 @@ fn clone_vmr(
 }
 
 /// Clones every declared child repo of `vmr` that is not cloned yet, in
-/// parallel, reporting one repo outcome each against every member repo.
+/// parallel, reporting against every member repo. A worktree root gets child
+/// worktrees instead, of clones in the main root, so that removing it loses
+/// no repo.
 fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
 {
     // Find the declared child repos that are not cloned
@@ -94,11 +96,23 @@ fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
         || git.origin_url(vmr.path())
     )?;
 
-    // Clone them in parallel
-    let outcomes = missing
-        .par_iter()
-        .map(|declaration| git.clone_child(vmr.path(), declaration, &root_url))
-        .collect::<Vec<_>>();
+    // Clone them in parallel, by way of the main root in a worktree root
+    let outcomes = match MainRoot::of(git, vmr.path())?
+    {
+        Some(main) => missing
+            .par_iter()
+            .flat_map_iter(|declaration| {
+                main.add_child(git, vmr.path(), declaration, &root_url)
+            })
+            .collect::<Vec<_>>(),
+        None => missing
+            .par_iter()
+            .map(|declaration| {
+                let cloned = "Cloned".to_owned();
+                git.clone_child(vmr.path(), declaration, &root_url, cloned)
+            })
+            .collect()
+    };
     let local_url_blocked = outcomes.iter().any(|outcome| {
         matches!(outcome, Ok(RepoOutcome::Failure(failure))
             if failure.message.contains(LOCAL_URL_BLOCKED))
@@ -127,6 +141,92 @@ fn clone_children(git: &Git, vmr: &Vmr) -> Result<Rendered>
         );
     }
     result
+}
+
+/// The main VMR root, seen from one of its worktree roots, which has `head`
+/// checked out.
+struct MainRoot
+{
+    membership: Membership,
+    head: Head
+}
+
+impl MainRoot
+{
+    /// The main root of the worktree root at `root`, or `None` if `root` is
+    /// the main one, or the root repo has no working tree to hold child repos.
+    fn of(git: &Git, root: &Path) -> Result<Option<MainRoot>>
+    {
+        // Only a linked worktree, or a repo with its repository elsewhere,
+        // has a `.git` file
+        if !root.join(".git").is_file()
+        {
+            return Ok(None);
+        }
+
+        // Require another worktree to be the main one
+        let worktrees = git.worktree_list(root)?;
+        let main = main_path(&worktrees, root);
+        if comparable_path(main) == comparable_path(root)
+            || !main.join(".git").exists()
+        {
+            return Ok(None);
+        }
+
+        Ok(Some(MainRoot {
+            membership: Membership::at(git, main)?,
+            head: git.head(root)?
+        }))
+    }
+
+    /// Adds a worktree of the child repo that `declaration` declares to the
+    /// worktree root at `root`, cloning the repo into the main root if it is
+    /// not there. Returns the outcome of each step taken.
+    fn add_child(
+        &self,
+        git: &Git,
+        root: &Path,
+        declaration: &Declaration,
+        root_url: &RootUrl
+    ) -> Vec<GitCommandResult>
+    {
+        // Find the repo in the main root, or clone it into there
+        let main = &self.membership.root().absolute_path;
+        let path = declaration.path.as_str();
+        let mut outcomes = Vec::new();
+        let repo = match self.membership.place(declaration)
+        {
+            Place::Cloned(repo) => repo,
+            Place::Absent(declaration) =>
+            {
+                let cloned = format!("Cloned into '{}'", main.display());
+                let outcome =
+                    git.clone_child(main, &declaration, root_url, cloned);
+                let failed = !succeeded(&outcome);
+                outcomes.push(outcome);
+                if failed
+                {
+                    return outcomes;
+                }
+                Repo::child(main, &declaration)
+            }
+            Place::Taken { by } =>
+            {
+                return vec![Ok(failure_message(
+                    path,
+                    format!(
+                        "'{}' holds child repo '{by}'",
+                        main.join(path).display()
+                    )
+                ))];
+            }
+        };
+
+        // Add the worktree, reporting it by its path in the worktree root
+        let repo = Repo { path: path.to_owned(), ..repo };
+        outcomes.push(git.worktree_add_on(&repo, &root.join(path), &self.head));
+        outcomes
+    }
 }
 
 /// Clone a virtual monorepo into a new directory
@@ -227,13 +327,68 @@ impl Git
         ])
     }
 
+    /// Adds a worktree of the child repo `repo` at `target`, on the branch of
+    /// `head`, the root repo's. A branch the child repo lacks starts from the
+    /// remote's branch of that name, or else from its default branch.
+    fn worktree_add_on(
+        &self,
+        repo: &Repo,
+        target: &Path,
+        head: &Head
+    ) -> GitCommandResult
+    {
+        // Find the default branch, which only a clone knows
+        let default = "origin/HEAD";
+        let default = self
+            .ref_exists(
+                &repo.absolute_path,
+                &format!("refs/remotes/{default}")
+            )?
+            .then_some(default);
+
+        // Detach like a root repo that is on no branch
+        let branch = match head
+        {
+            Head::Branch(branch) | Head::Unborn(branch) => branch,
+            Head::Detached(_) =>
+                return self.worktree_add(repo, target, &["--detach"], default),
+        };
+
+        // Check out the branch, or create it from the remote's or the default
+        if self.branch_exists(&repo.absolute_path, branch)?
+        {
+            return self.worktree_add(repo, target, &[], Some(branch));
+        }
+        let remote = format!("origin/{branch}");
+        if self.ref_exists(
+            &repo.absolute_path,
+            &format!("refs/remotes/{remote}")
+        )?
+        {
+            let options = ["--track", "-b", branch];
+            return self.worktree_add(repo, target, &options, Some(&remote));
+        }
+        match default
+        {
+            Some(default) => self.worktree_add(
+                repo,
+                target,
+                &["--no-track", "-b", branch],
+                Some(default)
+            ),
+            None => self.worktree_add(repo, target, &["-b", branch], None)
+        }
+    }
+
     /// Clones the child repo `declaration` declares at the VMR root `root`,
-    /// resolving a relative URL against `root_url`.
+    /// resolving a relative URL against `root_url` and reporting success as
+    /// `cloned`.
     fn clone_child(
         &self,
         root: &Path,
         declaration: &Declaration,
-        root_url: &RootUrl
+        root_url: &RootUrl,
+        cloned: String
     ) -> GitCommandResult
     {
         // Skip a child repo declared without a URL
@@ -273,7 +428,7 @@ impl Git
         command_result(
             &repo,
             &output,
-            SuccessReport::fixed("Cloned".to_owned()),
+            SuccessReport::fixed(cloned),
             FailureReport::line(Streams::StderrThenStdout, "git clone failed")
         )
     }

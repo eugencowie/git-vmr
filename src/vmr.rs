@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 pub use candidate::{Candidate, TRACKED};
 pub use ignore::IgnoreFiles;
 pub use manifest::{Declaration, Manifest, ManifestEditor, RepoPath};
-pub use membership::{Classification, Membership};
+pub use membership::{Classification, Membership, Place};
 use path_clean::PathClean;
 pub use repo::{Repo, RepoKind};
 use std::fs;
