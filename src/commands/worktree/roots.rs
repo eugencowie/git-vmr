@@ -579,22 +579,17 @@ enum AddMode
 
 /// Resolves symlinks, and on Windows short (`RUNNER~1`) and verbatim
 /// spellings, so a user's path compares equal to the one git reports. A path
-/// that no longer exists is resolved as far as its parent.
+/// that no longer exists is resolved as far as its nearest ancestor that does.
 fn comparable_path(path: &Path) -> PathBuf
 {
-    // Resolve the whole path
+    // Resolve the longest part that exists, and keep the rest as it is
     let path = path.clean();
-    if let Ok(resolved) = path.canonicalize()
-    {
-        return resolved;
-    }
-
-    // Resolve its parent
-    match (path.parent().map(Path::canonicalize), path.file_name())
-    {
-        (Some(Ok(parent)), Some(name)) => parent.join(name),
-        _ => path
-    }
+    let resolved = path.ancestors().find_map(|ancestor| {
+        let rest = path.strip_prefix(ancestor).ok()?;
+        let resolved = ancestor.canonicalize().ok()?;
+        Some(resolved.join(rest))
+    });
+    resolved.unwrap_or(path)
 }
 
 /// One record of `git worktree list`.
@@ -904,19 +899,37 @@ mod tests
     }
 
     #[test]
-    fn compares_paths_whose_last_component_is_gone()
+    fn compares_paths_that_no_longer_exist()
     {
         // Arrange
         let tmp = tempfile::tempdir().unwrap();
         let canonical = tmp.path().canonicalize().unwrap();
 
         // Act + Assert
-        for name in ["", "gone"]
+        for name in ["", "gone", "gone/child"]
         {
             assert_eq!(
                 comparable_path(&tmp.path().join("x/..").join(name)),
                 canonical.join(name).clean()
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn compares_missing_paths_through_a_symlink()
+    {
+        // Arrange
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // Act + Assert
+        assert_eq!(
+            comparable_path(&link.join("gone/child")),
+            comparable_path(&real.join("gone/child"))
+        );
     }
 }
