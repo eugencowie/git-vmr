@@ -2,7 +2,7 @@ mod common;
 
 use common::{
     TestVmr, commit_file, git, git_command, git_output, git_vmr, init_repo,
-    init_vmr, write_commit
+    init_vmr, shown_dir, write_commit
 };
 use predicates::prelude::*;
 use std::fs;
@@ -1580,9 +1580,9 @@ fn worktree_commands_run_from_inside_a_worktree_root()
         .success()
         .stdout(format!(
             "{} [second]\n{} [master]\n{} [wt]\n",
-            listed_path(&fixture.sibling("second")),
-            listed_path(fixture.path()),
-            listed_path(&wt)
+            listed_path(&shown_dir(&fixture.sibling("second"))),
+            listed_path(&shown_dir(fixture.path())),
+            listed_path(&shown_dir(&wt))
         ));
 
     // Act + Assert
